@@ -2,11 +2,8 @@
  * One MindAR instance on the **full uploaded video** (no per-panel zoom crop).
  * Split panels each render their own model but share this tracker’s face estimate + camera.
  */
-import * as THREE from 'three';
 import { MindARThree } from 'mindar-face-three';
-import { cropPixelSize } from './podcastSplitLayout.js';
-
-const FULL_RECT = { x: 0, y: 0, w: 1, h: 1 };
+import { trackingPixelSize } from './podcastSplitLayout.js';
 
 let gUMPatchChain = Promise.resolve();
 function startMindARWithStream(mindar, stream) {
@@ -44,10 +41,22 @@ export class PodcastTrackerHub {
     this.faceAnchor = null;
     this.cropCanvas = null;
     this.sourceVideo = null;
-    this._pump = null;
+    this._feedCanvas = false;
     this._mirror = false;
     this.running = false;
+    this.trackingWidth = 0;
+    this.trackingHeight = 0;
     this._listeners = new Set();
+    /** Which split panel owns the tracked face for video expressions (-1 = none / unknown). */
+    this.videoExpressionLane = -1;
+    this._laneRects = null;
+    this._mirrorVideo = false;
+  }
+
+  setLaneLayout(rects, { mirror = false } = {}) {
+    this._laneRects = Array.isArray(rects) ? rects.map((r) => ({ ...r })) : null;
+    this._mirrorVideo = !!mirror;
+    this._updateVideoExpressionLane();
   }
 
   subscribe(fn) {
@@ -56,6 +65,7 @@ export class PodcastTrackerHub {
   }
 
   _notify() {
+    this._updateVideoExpressionLane();
     for (const fn of this._listeners) {
       try {
         fn(this);
@@ -65,13 +75,47 @@ export class PodcastTrackerHub {
     }
   }
 
+  _faceCenterX01() {
+    const g = this.faceAnchor?.group;
+    if (!g || !this.hasFace()) return null;
+    g.updateMatrixWorld(true, false);
+    const tx = g.matrix.elements[12];
+    let nx = tx * 2.15 + 0.5;
+    if (this._mirrorVideo) nx = 1 - nx;
+    return Math.max(0, Math.min(1, nx));
+  }
+
+  _updateVideoExpressionLane() {
+    const rects = this._laneRects;
+    if (!rects?.length) {
+      this.videoExpressionLane = -1;
+      return;
+    }
+    const nx = this._faceCenterX01();
+    if (nx == null) {
+      this.videoExpressionLane = -1;
+      return;
+    }
+    let hit = -1;
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      const x0 = Number(r.x) || 0;
+      const x1 = x0 + (Number(r.w) || 1);
+      if (nx >= x0 && nx <= x1) {
+        hit = i;
+        break;
+      }
+    }
+    this.videoExpressionLane = hit < 0 && rects.length === 1 ? 0 : hit;
+  }
+
   _drawFullFrame() {
+    if (!this._feedCanvas) return;
     const v = this.sourceVideo;
     const c = this.cropCanvas;
     if (!v || !c || !v.videoWidth || v.readyState < 2) return;
     const ctx = c.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingEnabled = false;
     if (this._mirror) {
       ctx.save();
       ctx.translate(c.width, 0);
@@ -83,29 +127,44 @@ export class PodcastTrackerHub {
     }
   }
 
+  /** Prefer video.captureStream() like face-follow (full resolution, no 30fps canvas cap). */
+  _trackingStream(sourceVideo) {
+    if (typeof sourceVideo.captureStream === 'function') {
+      try {
+        const stream = sourceVideo.captureStream();
+        if (stream?.getVideoTracks()?.length) return { stream, viaCanvas: false };
+      } catch {
+        /* canvas fallback */
+      }
+    }
+    const { width, height } = trackingPixelSize(sourceVideo.videoWidth, sourceVideo.videoHeight);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    this.cropCanvas = canvas;
+    this._drawFullFrame();
+    const stream = canvas.captureStream();
+    if (!stream?.getVideoTracks()?.length) throw new Error('Cannot capture full video for tracking');
+    return { stream, viaCanvas: true };
+  }
+
   async start(sourceVideo, { mirror = false } = {}) {
     if (this.running) await this.stop();
     if (!sourceVideo?.videoWidth) throw new Error('Upload a video first');
 
     this.sourceVideo = sourceVideo;
     this._mirror = !!mirror;
+    const { width, height } = trackingPixelSize(sourceVideo.videoWidth, sourceVideo.videoHeight);
+    this.trackingWidth = width;
+    this.trackingHeight = height;
 
     this.container = document.createElement('div');
     this.container.setAttribute('aria-hidden', 'true');
-    this.container.style.cssText =
-      'position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:0;pointer-events:none;z-index:-1;';
+    this.container.style.cssText = `position:fixed;left:0;top:0;width:${width}px;height:${height}px;overflow:hidden;opacity:0;pointer-events:none;z-index:-1;`;
     document.body.appendChild(this.container);
 
-    const { width, height } = cropPixelSize(FULL_RECT, sourceVideo.videoWidth, sourceVideo.videoHeight);
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    this.cropCanvas = canvas;
-    this._drawFullFrame();
-    this._pump = setInterval(() => this._drawFullFrame(), 33);
-
-    const stream = canvas.captureStream(30);
-    if (!stream.getVideoTracks().length) throw new Error('Cannot capture full video for tracking');
+    const { stream, viaCanvas } = this._trackingStream(sourceVideo);
+    this._feedCanvas = viaCanvas;
 
     const mindar = new MindARThree({
       container: this.container,
@@ -117,6 +176,7 @@ export class PodcastTrackerHub {
     this.mindar = mindar;
     ({ renderer: this.renderer, scene: this.scene, camera: this.camera } = mindar);
     this.faceAnchor = mindar.addAnchor(1);
+    this.renderer.setPixelRatio(1);
 
     await startMindARWithStream(mindar, stream);
     mindar.video?.play?.().catch(() => {});
@@ -124,6 +184,8 @@ export class PodcastTrackerHub {
     this.running = true;
     this.renderer.setAnimationLoop(() => {
       if (!this.running) return;
+      if (this._feedCanvas) this._drawFullFrame();
+      this.renderer.render(this.scene, this.camera);
       this._notify();
     });
   }
@@ -135,8 +197,6 @@ export class PodcastTrackerHub {
     } catch {
       /* ignore */
     }
-    if (this._pump) clearInterval(this._pump);
-    this._pump = null;
     if (this.mindar) {
       try {
         this.mindar.stop();
@@ -152,6 +212,7 @@ export class PodcastTrackerHub {
     this.camera = null;
     this.faceAnchor = null;
     this.cropCanvas = null;
+    this._feedCanvas = false;
     this._listeners.clear();
   }
 
@@ -164,27 +225,26 @@ export class PodcastTrackerHub {
     return !!est?.blendshapes?.categories?.length;
   }
 
-  /** Copy MindAR camera + anchor into a lane’s scene. */
   syncLaneCamera(laneCamera, laneAnchorGroup) {
-    if (!this.camera || !laneCamera) return;
-    const panelAspect = laneCamera.aspect;
+    if (!this.camera || !laneCamera) return false;
+
+    laneCamera.matrixAutoUpdate = true;
     laneCamera.fov = this.camera.fov;
     laneCamera.near = this.camera.near;
     laneCamera.far = this.camera.far;
     laneCamera.position.copy(this.camera.position);
     laneCamera.quaternion.copy(this.camera.quaternion);
-    laneCamera.aspect = panelAspect;
+    laneCamera.aspect = this.camera.aspect;
     laneCamera.updateProjectionMatrix();
     laneCamera.updateMatrixWorld(true);
 
-    if (!laneAnchorGroup || !this.faceAnchor?.group) return;
-    const tracked = this.hasFace();
+    if (!laneAnchorGroup || !this.faceAnchor?.group) return this.hasFace();
     laneAnchorGroup.visible = true;
-    if (tracked) {
-      laneAnchorGroup.matrix.copy(this.faceAnchor.group.matrix);
-      laneAnchorGroup.matrixAutoUpdate = false;
-    }
+    this.faceAnchor.group.updateWorldMatrix(true, false);
+    laneAnchorGroup.matrixAutoUpdate = false;
+    laneAnchorGroup.matrix.copy(this.faceAnchor.group.matrix);
+    laneAnchorGroup.matrixWorldNeedsUpdate = true;
     laneAnchorGroup.updateMatrixWorld(true);
-    return tracked;
+    return this.hasFace();
   }
 }

@@ -17,12 +17,18 @@ import {
   HUB_PLACEMENT_UNIT,
   HUB_OVERLAY_DEPTH,
 } from './podcastSplitConfig.js';
-import { cropPixelSize, cropSourceRect } from './podcastSplitLayout.js';
+import { cropSourceRect, trackingCropPixelSize } from './podcastSplitLayout.js';
 import { laneSensitivities, laneTrackingLerp } from './podcastSplitConfig.js';
 import { PodcastLanePlacementDrag } from './podcastSplitLaneDrag.js';
 
 /** Distance (m) from MindAR camera when pinning the anchor (non-hub lanes only). */
-const MANUAL_ANCHOR_DEPTH = 0.52;
+/**
+ * MindAR's face camera works in cm-like units (near plane = 1). Overlay poses are authored in metres
+ * (like the manual hub overlay) and scaled by this so they sit well beyond the near plane.
+ */
+const FALLBACK_UNIT_SCALE = 100;
+/** Frames the tracked anchor may sit outside the panel before the model falls back to a centred pose. */
+const OFF_VIEW_FRAMES = 20;
 /** Target head size (m) in hub overlay after auto-fit. */
 const HUB_TARGET_HEAD_SIZE = 0.32;
 
@@ -45,6 +51,18 @@ function meshKind(mesh) {
   if (BODY_NAME_RE.test(n)) return 'body';
   return 'other';
 }
+
+/** Stand-in tracker for manual mode: never sees a face, never moves the camera. */
+const NO_TRACKER = Object.freeze({
+  videoExpressionLane: -1,
+  cropCanvas: null,
+  trackingWidth: 0,
+  trackingHeight: 0,
+  subscribe: () => () => {},
+  hasFace: () => false,
+  getLatestEstimate: () => null,
+  syncLaneCamera: () => false,
+});
 
 let startChain = Promise.resolve();
 function startMindAR(mindar, stream) {
@@ -99,6 +117,10 @@ export class PodcastLane {
     /** Panel display crop (split region); tracking uses shared hub full frame. */
     this.displayRect = null;
     this.hub = null;
+    /** Manual overlay mode (no face tracking). */
+    this.manual = false;
+    /** Follows panel camera in world space (must be in {@link scene}, not a child of camera). */
+    this.overlayRig = null;
     this._pump = null;
     this._loadToken = 0;
     this._endResolve = null;
@@ -112,9 +134,50 @@ export class PodcastLane {
     this._trackingFace = false;
     this._viewportFitTick = 0;
     this._manualMatrix = new THREE.Matrix4();
+    /** True once MindAR has driven the anchor; then a lost face holds the last pose instead of snapping to centre. */
+    this._everTracked = false;
+    /** Per-character tracking direction rig (non-hub path). */
+    this.trackRig = null;
+    this._rigReady = false;
+    this._rigPos = new THREE.Vector3();
+    this._rigQuat = new THREE.Quaternion();
+    this._rigScale = new THREE.Vector3(1, 1, 1);
+    this._viewPos = new THREE.Vector3();
+    this._unitScaleVec = new THREE.Vector3(1, 1, 1);
+    this._trackedMatrix = new THREE.Matrix4();
+    /** True while the model is shown as a centred overlay instead of on the tracked face. */
+    this._overlayFallback = false;
+    this._wasOffView = false;
+    this._fallbackFit = 1;
+    this._offViewFrames = 0;
+    this._rigEuler = new THREE.Euler(0, 0, 0, 'YXZ');
     this.placementDrag = null;
     this._onPlacementDragChange = null;
     this._headFollowQuat = new THREE.Quaternion();
+    /**
+     * normal = follow video face when routed to this panel;
+     * silent = no expressions;
+     * dialogue = this character’s line is playing (audio lip-sync).
+     */
+    this.expressionDrive = 'normal';
+    /** Per-panel MindAR: refresh crop canvas each animation frame (face-follow path). */
+    this._feedCropCanvas = false;
+  }
+
+  setExpressionDrive(mode) {
+    const allowed = new Set(['normal', 'silent', 'dialogue']);
+    this.expressionDrive = allowed.has(mode) ? mode : 'normal';
+  }
+
+  /** Whether this lane may apply video blendshapes from the shared tracker. */
+  _shouldApplyVideoExpressions() {
+    if (this.expressionDrive === 'silent' || this.expressionDrive === 'dialogue') return false;
+    if (this.hub) {
+      const owner = this.hub.videoExpressionLane;
+      if (owner < 0) return false;
+      return owner === this.index;
+    }
+    return true;
   }
 
   _ensureTransparentRenderer() {
@@ -124,6 +187,52 @@ export class PodcastLane {
     if ('toneMappingExposure' in this.renderer) this.renderer.toneMappingExposure = 1;
     this.renderer.domElement.style.background = 'transparent';
     if (this.scene) this.scene.background = null;
+  }
+
+  /** Crop the full-frame tracker camera so this panel matches its video region. */
+  _applyCropViewOffset() {
+    const cam = this.camera;
+    const rect = this.displayRect ?? this.rect;
+    const el = this.renderer?.domElement;
+    if (!cam || !rect || !el) return;
+    const viewW = Math.max(1, el.clientWidth || el.width);
+    const viewH = Math.max(1, el.clientHeight || el.height);
+  const hubCanvas = this.hub?.cropCanvas;
+  const rx = Number(rect.x) || 0;
+  const ry = Number(rect.y) || 0;
+  const rw = Math.max(0.02, Number(rect.w) || 1);
+  const rh = Math.max(0.02, Number(rect.h) || 1);
+  let fullW = this.hub?.trackingWidth || 0;
+  let fullH = this.hub?.trackingHeight || 0;
+  if (!fullW || !fullH) {
+    fullW = hubCanvas?.width || viewW / rw;
+    fullH = hubCanvas?.height || viewH / rh;
+  }
+  const offsetX = rx * fullW;
+  const offsetY = ry * fullH;
+    cam.setViewOffset(fullW, fullH, offsetX, offsetY, viewW, viewH);
+  }
+
+  _clearCropViewOffset() {
+    if (this.camera?.view) this.camera.clearViewOffset();
+  }
+
+  /** Drive this panel from the shared tracker: camera + face anchor, like face-follow. */
+  _syncHubFaceFollow() {
+    if (!this.hub || !this.camera || !this.overlayRig) return false;
+    const tracked = this.hub.syncLaneCamera(this.camera, this.overlayRig);
+    this._applyCropViewOffset();
+    return tracked;
+  }
+
+  /** Copy panel camera pose onto overlay rig so children are drawn by {@link THREE.WebGLRenderer#render}. */
+  _syncOverlayRig() {
+    if (!this.hub || !this.overlayRig || !this.camera) return;
+    this.overlayRig.visible = true;
+    this.overlayRig.matrixAutoUpdate = false;
+    this.camera.updateMatrixWorld(true, false);
+    this.overlayRig.matrix.copy(this.camera.matrixWorld);
+    this.overlayRig.updateMatrixWorld(true);
   }
 
   /** Stable camera for hub overlay: model sits in front of a fixed view (not copied from MindAR). */
@@ -157,6 +266,7 @@ export class PodcastLane {
 
   keepModelVisible() {
     if (!this.modelLoaded) return;
+    if (this.overlayRig) this.overlayRig.visible = true;
     if (this.faceAnchor?.group) this.faceAnchor.group.visible = true;
     if (this.modelPivot) {
       this.modelPivot.visible = true;
@@ -169,24 +279,8 @@ export class PodcastLane {
     root.traverse((o) => {
       if (!o.isMesh) return;
       o.frustumCulled = false;
-      o.visible = true;
     });
-  }
-
-  /** When hub + followFace: copy head rotation from tracker, not world position (keeps model on screen). */
-  _applyHubHeadRotation() {
-    if (!this.hub || !this.settings.followFace || !this.hub.hasFace() || !this.modelPivot) return;
-    const hubAnchor = this.hub.faceAnchor?.group;
-    if (!hubAnchor) return;
-    hubAnchor.updateWorldMatrix(true, false);
-    const deg = Math.PI / 180;
-    const p = this.settings.placement;
-    const e = new THREE.Euler().setFromQuaternion(hubAnchor.quaternion, 'YXZ');
-    this.modelPivot.rotation.set(
-      p.rotX * deg + e.x * 0.35,
-      p.rotY * deg + e.y * 0.85,
-      p.rotZ * deg + e.z * 0.35
-    );
+    this._applyBodyParts();
   }
 
   async _waitForContainerSize(el, maxMs = 3000) {
@@ -206,7 +300,7 @@ export class PodcastLane {
     const gl = this.renderer.domElement;
     const pe = this.modelLoaded ? 'auto' : 'none';
     const cursor = this.modelLoaded ? 'grab' : 'default';
-    gl.style.cssText = `${fill}z-index:2;pointer-events:${pe};cursor:${cursor};background:transparent;opacity:1;`;
+    gl.style.cssText = `${fill}z-index:3;pointer-events:${pe};cursor:${cursor};background:transparent;opacity:1;`;
     if (this.hub) {
       if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;';
       return;
@@ -225,14 +319,24 @@ export class PodcastLane {
     this._resizeObs.observe(this.viewEl);
   }
 
-  async start({ sourceVideo, displayRect, rect, mirror = false, hub = null }) {
+  /** Face-follow wanted and a tracker is actually driving this lane (never in manual mode). */
+  _follow() {
+    return !this.manual && !!this.settings.followFace;
+  }
+
+  /**
+   * @param {boolean} [manual] No face tracking at all: the model is a plain overlay you place by hand
+   *   (drag / sliders). Needs no camera or MindAR, so it always shows.
+   */
+  async start({ sourceVideo, displayRect, rect, mirror = false, hub = null, manual = false }) {
     if (this.running) await this.stop();
     if (!sourceVideo?.videoWidth) throw new Error('Upload a video first');
 
     this.sourceVideo = sourceVideo;
     this.displayRect = displayRect ?? rect;
     this.rect = this.displayRect;
-    this.hub = hub || null;
+    this.manual = !!manual;
+    this.hub = this.manual ? NO_TRACKER : hub || null;
     this._mirrorFlip = !!mirror;
 
     await this._waitForContainerSize(this.viewEl);
@@ -242,15 +346,19 @@ export class PodcastLane {
       return;
     }
 
-    const { width, height } = cropPixelSize(this.displayRect, sourceVideo.videoWidth, sourceVideo.videoHeight);
+    const { width, height } = trackingCropPixelSize(
+      this.displayRect,
+      sourceVideo.videoWidth,
+      sourceVideo.videoHeight
+    );
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     this.cropCanvas = canvas;
     this._drawFrame();
-    this._pump = setInterval(() => this._drawFrame(), 33);
 
-    const stream = canvas.captureStream(30);
+    /** No fixed fps: a new frame is pushed whenever the crop canvas is redrawn (0 would need requestFrame()). */
+    const stream = canvas.captureStream();
     if (!stream.getVideoTracks().length) {
       this._clearPump();
       throw new Error('This browser cannot capture the cropped video');
@@ -277,8 +385,14 @@ export class PodcastLane {
 
     this.faceAnchor = mindar.addAnchor(1);
     this.modelPivot = new THREE.Group();
-    this.faceAnchor.group.add(this.modelPivot);
+    // MindAR drives faceAnchor; trackRig copies its pose with the per-character direction / gain / smoothing settings.
+    this.trackRig = new THREE.Group();
+    this.trackRig.name = 'podcastTrackRig';
+    this.trackRig.matrixAutoUpdate = false;
+    this.scene.add(this.trackRig);
+    this.trackRig.add(this.modelPivot);
     this.faceAnchor.group.visible = true;
+    this._rigReady = false;
 
     this.bgPreview = document.createElement('canvas');
     this.bgPreview.className = 'lane-bg-preview';
@@ -292,6 +406,8 @@ export class PodcastLane {
     }
 
     this.mindar.video?.play?.().catch(() => {});
+    this._feedCropCanvas = true;
+    this._everTracked = false;
     this.fitLaneViewport();
     this._observeViewport();
     this.running = true;
@@ -331,9 +447,12 @@ export class PodcastLane {
     fill.position.set(-0.4, -0.2, 0.8);
     this.scene.add(fill);
 
-    /** Camera child = same overlay space as face-follow sliders, scaled in {@link _applyPlacement}. */
+    this.overlayRig = new THREE.Group();
+    this.overlayRig.name = 'podcastOverlayRig';
+    this.scene.add(this.overlayRig);
     this.modelPivot = new THREE.Group();
-    this.camera.add(this.modelPivot);
+    this.modelPivot.name = 'podcastModelPivot';
+    this.overlayRig.add(this.modelPivot);
     this.faceAnchor = { group: this.modelPivot };
 
     this.mindar = null;
@@ -346,6 +465,9 @@ export class PodcastLane {
     this._initialFitDone = false;
     this._trackingFace = false;
     this._attachPlacementDrag();
+    this._hubUnsub = this.hub.subscribe(() => {
+      if (this.running && this._follow()) this._syncHubFaceFollow();
+    });
     this.renderer.setAnimationLoop(() => this._onLoop());
   }
 
@@ -354,7 +476,8 @@ export class PodcastLane {
     const w = Math.max(1, this.viewEl.clientWidth);
     const h = Math.max(1, this.viewEl.clientHeight);
     this.renderer.setSize(w, h, false);
-    if (this.camera) {
+    const followHub = !!(this.hub && this._follow());
+    if (this.camera && !followHub) {
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
     }
@@ -384,9 +507,12 @@ export class PodcastLane {
   }
 
   /** Re-center model in the panel (hub overlay). */
-  ensureVisibleOnScreen() {
-    if (this.hub) {
+  ensureVisibleOnScreen({ resetPlacement = false } = {}) {
+    if (resetPlacement) {
       Object.assign(this.settings.placement, { ...PODCAST_VISIBLE_PLACEMENT });
+    }
+    if (this.hub) {
+      this._syncOverlayRig();
       this._fitModelToOverlayView();
     }
     this.applySettings();
@@ -409,8 +535,8 @@ export class PodcastLane {
     if (c) {
       const { sx, sy, sw, sh } = cropSourceRect(rect, v.videoWidth, v.videoHeight);
       const ctx = c.getContext('2d');
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+      ctx.imageSmoothingEnabled = !this._feedCropCanvas;
+      if (!this._feedCropCanvas) ctx.imageSmoothingQuality = 'high';
       if (this._mirrorFlip) {
         ctx.save();
         ctx.translate(c.width, 0);
@@ -482,6 +608,9 @@ export class PodcastLane {
     } catch {
       /* ignore */
     }
+    this._hubUnsub?.();
+    this._hubUnsub = null;
+    this._feedCropCanvas = false;
     this.viewEl.innerHTML = '';
     this.mindar = null;
     this.hub = null;
@@ -489,6 +618,11 @@ export class PodcastLane {
     this.scene = null;
     this.camera = null;
     this.faceAnchor = null;
+    this.overlayRig = null;
+    this.trackRig = null;
+    this._rigReady = false;
+    this._overlayFallback = false;
+    this._wasOffView = false;
     this.modelPivot = null;
     this.avatar = null;
     this.cropCanvas = null;
@@ -505,7 +639,7 @@ export class PodcastLane {
     this.audioLip.dispose();
   }
 
-  async loadModel({ initialAutoFit = false } = {}) {
+  async loadModel({ initialAutoFit = true, resetPlacement = false } = {}) {
     if (!this.running || !this.modelPivot) throw new Error('Start tracking first');
     const token = ++this._loadToken;
     const wantedId = this.settings.modelId;
@@ -513,7 +647,12 @@ export class PodcastLane {
     this.modelMissing = !!wantedId && source.id !== wantedId;
 
     const avatar = new FaceAvatar();
-    const sceneRoot = await avatar.init(source);
+    let sceneRoot;
+    try {
+      sceneRoot = await avatar.init(source);
+    } catch (err) {
+      throw new Error(err?.message || `Could not load “${source.name || wantedId}”`);
+    }
     if (token !== this._loadToken || !this.modelPivot) return null;
     if (!sceneRoot) throw new Error(`Model “${source.name || wantedId}” is empty or invalid`);
 
@@ -525,17 +664,18 @@ export class PodcastLane {
     this.settings.modelId = source.id;
     this.settings.modelName = source.name;
 
-    const doInitialFit = initialAutoFit || !this._initialFitDone;
-    if (doInitialFit) {
+    if (resetPlacement) {
       Object.assign(
         this.settings.placement,
         this.hub ? { ...PODCAST_VISIBLE_PLACEMENT } : { ...PODCAST_DEFAULT_PLACEMENT }
       );
-      this._initialFitDone = true;
     }
+    this._initialFitDone = true;
     attachModelLikeBlender(sceneRoot, { blenderScale: 2, vrm: avatar.vrm });
-    if (this.hub) this._fitModelToOverlayView();
+    this._measureFallbackFit();
+    if (this.hub && resetPlacement) this._fitModelToOverlayView();
     this._trackingFace = false;
+    if (this.hub) this._syncOverlayRig();
     this.applySettings();
     if (!this.hub) this._pinManualAnchor();
     this.keepModelVisible();
@@ -576,23 +716,142 @@ export class PodcastLane {
     }
   }
 
+  /** Re-evaluate the model's parent pose (tracked face or centred overlay). Kept for older call sites. */
   _pinManualAnchor() {
     if (this.hub) return;
-    const g = this.faceAnchor?.group;
+    this._updateTrackRig();
+  }
+
+  /**
+   * Overlay pose: the model sits centred in front of the lane camera, in metres like the manual hub overlay.
+   * MindAR's camera is in cm-like units (near plane = 1), so the rig is scaled by {@link FALLBACK_UNIT_SCALE};
+   * otherwise a model 0.5 units away would be clipped by the near plane and never show.
+   */
+  _overlayRigMatrix() {
     const cam = this.camera;
-    if (!g || !cam || this._trackingFace) return;
-
-    g.visible = true;
-    g.matrixAutoUpdate = false;
-
+    if (!cam) return this._manualMatrix;
     cam.updateWorldMatrix(true, false);
-    const p = this.settings.placement;
-    const depth = MANUAL_ANCHOR_DEPTH + (Number(p.posZ) || 0) * 0.008;
+    this._manualMatrix.copy(cam.matrixWorld);
+    this._manualMatrix.scale(this._unitScaleVec.setScalar(FALLBACK_UNIT_SCALE));
+    return this._manualMatrix;
+  }
 
-    const offset = new THREE.Matrix4().makeTranslation(0, 0, -depth);
-    this._manualMatrix.multiplyMatrices(cam.matrixWorld, offset);
-    g.matrix.copy(this._manualMatrix);
-    g.updateMatrixWorld(true);
+  /** True when the placement numbers are in overlay units (manual hub overlay or centred fallback). */
+  isOverlayPose() {
+    return !!this.hub || this._overlayFallback;
+  }
+
+  /** World units per metre of overlay placement (the fallback rig is scaled for MindAR's cm-like camera). */
+  overlayWorldPerMetre() {
+    return this.hub ? 1 : FALLBACK_UNIT_SCALE;
+  }
+
+  /** Scale that makes the whole model fill most of the panel in overlay mode (measured once per model load). */
+  _measureFallbackFit() {
+    const root = this._modelRoot();
+    const cam = this.camera;
+    this._fallbackFit = 1;
+    if (!root || !cam || this.hub) return;
+    root.updateWorldMatrix(true, true);
+    const box = new THREE.Box3().setFromObject(root);
+    if (box.isEmpty()) return;
+    const size = box.getSize(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 1e-6);
+    // Rig (if any) is scaled when measuring; convert back to metres.
+    const rigScale = this.trackRig ? new THREE.Vector3().setFromMatrixScale(this.trackRig.matrixWorld).x || 1 : 1;
+    const modelMax = maxDim / rigScale;
+    const halfFov = (cam.fov * Math.PI) / 360;
+    const viewH = 2 * HUB_OVERLAY_DEPTH * Math.tan(halfFov);
+    const viewW = viewH * (cam.aspect || 1);
+    const target = 0.87 * Math.min(viewH, viewW);
+    this._fallbackFit = Math.min(50, Math.max(0.001, target / modelMax));
+  }
+
+  /** True when the tracked pose (camera space) projects inside (a margin around) this panel, in front of the camera. */
+  _trackedPoseInView(pos) {
+    const cam = this.camera;
+    if (!cam) return true;
+    cam.updateWorldMatrix(true, false);
+    this._viewPos.copy(pos).applyMatrix4(cam.matrixWorld).project(cam);
+    const { x, y, z } = this._viewPos;
+    return Number.isFinite(x + y + z) && z > -1 && z < 1 && Math.abs(x) <= 1.4 && Math.abs(y) <= 1.4;
+  }
+
+  /**
+   * Parent pose for the model ({@link trackRig}), once per frame.
+   * - Tracked: MindAR's face anchor with this character's direction / gain / smoothing settings.
+   * - Overlay: centred in front of the camera (no face yet, Follow face off, or the tracked pose is off-panel),
+   *   so the model is never lost. A lost face after tracking started holds the last pose.
+   */
+  _updateTrackRig() {
+    const rig = this.trackRig;
+    const g = this.faceAnchor?.group;
+    if (!rig || !g) return;
+    rig.visible = true;
+    const t = this.settings.tracking;
+    const wantTracked = !!(this._follow() && this._everTracked && t);
+
+    let trackedOk = false;
+    if (wantTracked) {
+      g.matrix.decompose(this._rigPos, this._rigQuat, this._rigScale);
+      const move = Number(t.moveGain);
+      const rot = Number(t.rotGain);
+      const mg = Number.isFinite(move) ? move : 1;
+      const rg = Number.isFinite(rot) ? rot : 1;
+      const pos = this._rigPos;
+      pos.x *= (t.invertX ? -1 : 1) * mg;
+      pos.y *= (t.invertY ? -1 : 1) * mg;
+
+      const e = this._rigEuler.setFromQuaternion(this._rigQuat, 'YXZ');
+      e.x *= (t.invertPitch ? -1 : 1) * rg;
+      e.y *= (t.invertYaw ? -1 : 1) * rg;
+      e.z *= (t.invertRoll ? -1 : 1) * rg;
+      this._rigQuat.setFromEuler(e);
+
+      const s = Math.min(0.95, Math.max(0, Number(t.smoothing) || 0));
+      this._prevRigPos = this._prevRigPos || new THREE.Vector3();
+      this._prevRigQuat = this._prevRigQuat || new THREE.Quaternion();
+      if (s > 0 && this._rigReady) {
+        // Blend the new target toward the previous output (s = weight of the previous frame).
+        pos.lerp(this._prevRigPos, s);
+        this._rigQuat.slerp(this._prevRigQuat, s);
+      }
+      this._prevRigPos.copy(pos);
+      this._prevRigQuat.copy(this._rigQuat);
+      this._rigReady = true;
+      this._trackedMatrix.compose(pos, this._rigQuat, this._rigScale);
+
+      // Safety net: a tracked pose that lands outside the panel (bad detection, wrong crop) must not hide the model.
+      if (this._trackedPoseInView(pos)) {
+        this._offViewFrames = 0;
+        trackedOk = true;
+      } else {
+        this._offViewFrames += 1;
+        trackedOk = this._offViewFrames < OFF_VIEW_FRAMES;
+      }
+    } else {
+      this._rigReady = false;
+      this._offViewFrames = 0;
+    }
+
+    if (wantTracked && !trackedOk && this._offViewFrames === OFF_VIEW_FRAMES) {
+      console.warn(`[podcast-split] lane ${this.index + 1}: tracked face is outside the panel; showing the model centred`);
+      this.onStatus('Tracked face is outside this panel — showing model centred (check the crop)');
+    }
+    if (wantTracked && trackedOk && this._overlayFallback && this._offViewFrames === 0 && this._wasOffView) {
+      this.onStatus(`Following · ${this.settings.modelName || 'model'}`);
+    }
+    this._wasOffView = wantTracked && !trackedOk;
+
+    const overlay = !(wantTracked && trackedOk);
+    if (overlay !== this._overlayFallback) {
+      this._overlayFallback = overlay;
+      this._applyPlacement();
+    }
+    if (overlay) rig.matrix.copy(this._overlayRigMatrix());
+    else rig.matrix.copy(this._trackedMatrix);
+    rig.matrixWorldNeedsUpdate = true;
+    rig.updateMatrixWorld(true);
   }
 
   applySettings() {
@@ -610,25 +869,27 @@ export class PodcastLane {
     if (!this.modelPivot) return;
     const p = this.settings.placement;
     const deg = Math.PI / 180;
-    if (this.hub) {
+    const followHub = !!(this.hub && this._follow() && this.hub.hasFace());
+    // Overlay = manual hub overlay, or a MindAR lane with no usable tracked pose (centred in front of the camera).
+    const overlay = (this.hub && !followHub) || (!this.hub && this._overlayFallback);
+    if (overlay) {
       const u = HUB_PLACEMENT_UNIT;
       this.modelPivot.position.set(
         (Number(p.posX) || 0) * u * 2.8,
         (Number(p.posY) || 0) * u,
         -(HUB_OVERLAY_DEPTH - (Number(p.posZ) || 0) * u * 8)
       );
-      if (!this.settings.followFace) {
-        this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
-      }
+      this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
     } else {
       this.modelPivot.position.set(p.posX, p.posY, p.posZ);
-      if (!this.settings.followFace) {
-        this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
-      }
+      this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
     }
     this.modelPivot.scale.set(1, 1, 1);
     const root = this._modelRoot();
-    if (root) root.scale.setScalar(2 * (p.scaleMul || 1));
+    if (root) {
+      const fit = !this.hub && this._overlayFallback ? this._fallbackFit : 1;
+      root.scale.setScalar(2 * (p.scaleMul || 1) * fit);
+    }
   }
 
   _applyBodyParts() {
@@ -636,6 +897,8 @@ export class PodcastLane {
     if (!root) return;
     const parts = this.settings.bodyParts;
     const headOnly = !!parts.headOnly;
+    const showHead = headOnly ? true : parts.showHead !== false;
+    const showHair = headOnly ? true : parts.showHair !== false;
     root.traverse((obj) => {
       if (!obj.isMesh) return;
       let visible = true;
@@ -644,22 +907,22 @@ export class PodcastLane {
           visible = false;
           break;
         case 'head':
-          visible = parts.showHead;
+          visible = showHead;
           break;
         case 'hair':
-          visible = parts.showHair;
+          visible = showHair;
           break;
         case 'body':
-          visible = headOnly ? false : parts.showBody;
+          visible = headOnly ? false : parts.showBody !== false;
           break;
         case 'arms':
-          visible = headOnly ? false : parts.showArms;
+          visible = headOnly ? false : parts.showArms !== false;
           break;
         case 'legs':
-          visible = headOnly ? false : parts.showLegs;
+          visible = headOnly ? false : parts.showLegs !== false;
           break;
         default:
-          visible = headOnly ? false : parts.showBody || parts.showHead;
+          visible = headOnly ? false : parts.showBody !== false || showHead;
           break;
       }
       if (headOnly && /face|hair|eye|mouth|iris|highlight/i.test(String(obj.name || ''))) {
@@ -718,37 +981,41 @@ export class PodcastLane {
   _onLoop() {
     if (!this.renderer || !this.scene || !this.camera) return;
 
+    if (this._feedCropCanvas && this.cropCanvas) this._drawFrame();
+
     this._viewportFitTick += 1;
     if (this._viewportFitTick % 4 === 0) {
       this.fitLaneViewport();
       if (this.hub) this._resizeRenderer();
     }
 
-    if (this.hub) {
-      this._resetOverlayCamera();
-    }
-
     const hasFace = this._hasFaceEstimate();
-    const useMindarAnchor = !this.hub && !!(this.settings.followFace && hasFace);
+    const followHub = !!(this.hub && this._follow());
+    const useMindarAnchor = followHub || (!this.hub && !!(this.settings.followFace && hasFace));
     this._trackingFace = useMindarAnchor;
+    if (useMindarAnchor && !this.hub) this._everTracked = true;
+
+    if (this.hub) {
+      if (this._follow()) {
+        this._syncHubFaceFollow();
+      } else {
+        this._clearCropViewOffset();
+        this._resetOverlayCamera();
+        this._syncOverlayRig();
+      }
+    }
 
     this.keepModelVisible();
 
     if (this.hub) {
-      if (this.modelLoaded) {
-        this._applyPlacement();
-        if (this.settings.followFace && hasFace) this._applyHubHeadRotation();
-      }
+      if (this.modelLoaded) this._applyPlacement();
     } else {
       const g = this.faceAnchor?.group;
       if (g) {
         g.visible = true;
-        if (useMindarAnchor) {
-          g.matrixAutoUpdate = false;
-        } else {
-          this._pinManualAnchor();
-        }
+        g.matrixAutoUpdate = false;
       }
+      this._updateTrackRig();
     }
 
     const estimate = this._latestEstimate();
@@ -757,16 +1024,20 @@ export class PodcastLane {
       const opts = this._expressionOptions();
       avatar.setExpressionOptions(opts);
       const audioDriving =
-        opts.useAudioMouth && this.audioLip.enabled && this.audioLip.isPlaying();
+        this.expressionDrive !== 'silent' &&
+        opts.useAudioMouth &&
+        this.audioLip.enabled &&
+        this.audioLip.isPlaying();
+      const videoDriving = this._shouldApplyVideoExpressions();
 
       if (audioDriving) {
         avatar.updateAudioLipSync();
-        if (estimate?.blendshapes && opts.enabled) {
+        if (videoDriving && estimate?.blendshapes && opts.enabled) {
           avatar.updateFaceExpressionsLive(estimate.blendshapes);
         }
-      } else if (estimate?.blendshapes && opts.enabled) {
+      } else if (videoDriving && estimate?.blendshapes && opts.enabled) {
         avatar.updateBlendshapes(estimate.blendshapes);
-      } else if (!opts.enabled && !audioDriving) {
+      } else {
         avatar.fadeExpressions();
       }
       avatar.updateVrm(0.016);

@@ -36,16 +36,41 @@ export const PODCAST_VISIBLE_PLACEMENT = {
   scaleMul: 1.1,
 };
 
+export const DEFAULT_REF_AUDIO_URL = 'https://video.lovetoreads.com/clone_audio.wav?dfgdfgdg';
+
 export const DEFAULT_VOICE = Object.freeze({
   prompt: '',
   cfg: 2,
   normalize: false,
   denoise: false,
-  /** Voice cloning: reference wav is stored separately as a Blob. */
-  cloneEnabled: false,
+  /** Voice cloning: uploaded file (IndexedDB preset) or {@link DEFAULT_REF_AUDIO_URL}. */
+  cloneEnabled: true,
   usePromptText: false,
   promptText: '',
   refName: '',
+  refAudioUrl: DEFAULT_REF_AUDIO_URL,
+});
+
+/**
+ * How the tracked face pose is applied to the model (per character).
+ * MindAR's anchor can run mirrored vs the displayed video, so left/right (and turn / roll) are invertible.
+ */
+export const DEFAULT_TRACKING = Object.freeze({
+  /** Face moves left in the video -> model moves left (turn off if reversed). */
+  invertX: true,
+  invertY: false,
+  /** Head turn left/right (yaw). */
+  invertYaw: true,
+  /** Head nod up/down (pitch). */
+  invertPitch: false,
+  /** Head tilt (roll). */
+  invertRoll: true,
+  /** Multiplies sideways / vertical movement (1 = same as face-follow). */
+  moveGain: 1,
+  /** Multiplies head rotation (1 = same as face-follow). */
+  rotGain: 1,
+  /** 0 = raw tracking; higher = smoother but laggier. */
+  smoothing: 0,
 });
 
 export const DEFAULT_FACE = Object.freeze({
@@ -114,17 +139,45 @@ export function normalizeFace(raw) {
   };
 }
 
+export function normalizeTracking(raw) {
+  const d = DEFAULT_TRACKING;
+  return {
+    invertX: bool(raw?.invertX, d.invertX),
+    invertY: bool(raw?.invertY, d.invertY),
+    invertYaw: bool(raw?.invertYaw, d.invertYaw),
+    invertPitch: bool(raw?.invertPitch, d.invertPitch),
+    invertRoll: bool(raw?.invertRoll, d.invertRoll),
+    moveGain: num(raw?.moveGain, d.moveGain, 0, 4),
+    rotGain: num(raw?.rotGain, d.rotGain, 0, 3),
+    smoothing: num(raw?.smoothing, d.smoothing, 0, 0.95),
+  };
+}
+
 export function normalizeVoice(raw) {
   const d = DEFAULT_VOICE;
+  const refAudioUrl = str(raw?.refAudioUrl, d.refAudioUrl, 2048);
+  const hasLocalRef = typeof raw?.refName === 'string' && raw.refName.trim().length > 0;
+  const hasRef = !!refAudioUrl.trim() || hasLocalRef;
+  const cloneDefault =
+    typeof raw?.cloneEnabled === 'boolean'
+      ? raw.cloneEnabled
+      : hasRef
+        ? true
+        : d.cloneEnabled;
+  let cloneEnabled =
+    typeof raw?.cloneEnabled === 'boolean' ? raw.cloneEnabled : cloneDefault;
+  /** Reference URL or uploaded ref name present => always clone (avoids stale `false` from old saves / clear file). */
+  if (hasRef) cloneEnabled = true;
   return {
     prompt: str(raw?.prompt, d.prompt, 1000),
     cfg: num(raw?.cfg, d.cfg, 0.5, 5),
     normalize: bool(raw?.normalize, d.normalize),
     denoise: bool(raw?.denoise, d.denoise),
-    cloneEnabled: bool(raw?.cloneEnabled, d.cloneEnabled),
+    cloneEnabled,
     usePromptText: bool(raw?.usePromptText, d.usePromptText),
     promptText: str(raw?.promptText, d.promptText, 2000),
     refName: str(raw?.refName, d.refName, 200),
+    refAudioUrl,
   };
 }
 
@@ -132,13 +185,14 @@ export function normalizeVoice(raw) {
 export function normalizeLaneSettings(raw, index = 0) {
   return {
     label: str(raw?.label, defaultLaneLabel(index), 60) || defaultLaneLabel(index),
-    /** With shared full-frame tracker: tilt model with face (position stays draggable). */
-    followFace: bool(raw?.followFace, false),
+    /** Model is parented to the tracked face (moves and rotates with the head), like face-follow. */
+    followFace: bool(raw?.followFace, true),
     modelId: typeof raw?.modelId === 'string' && raw.modelId ? raw.modelId : FACE_MODEL_FALLBACK_ID,
     modelName: typeof raw?.modelName === 'string' ? raw.modelName : '',
     placement: normalizePlacement(raw?.placement),
     bodyParts: normalizeBodyParts(raw?.bodyParts),
     face: normalizeFace(raw?.face),
+    tracking: normalizeTracking(raw?.tracking),
     voice: normalizeVoice(raw?.voice),
   };
 }
@@ -181,6 +235,8 @@ export function normalizeScene(raw) {
     count,
     layoutId,
     mirror: bool(raw?.mirror, false),
+    /** No face tracking: models are plain overlays placed by hand. */
+    manualMode: bool(raw?.manualMode, false),
     loopVideo: bool(raw?.loopVideo, true),
     playVideo: bool(raw?.playVideo, true),
     gapSec: num(raw?.gapSec, 0.4, 0, 10),

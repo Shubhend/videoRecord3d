@@ -7,6 +7,8 @@ export const MAX_LANES = 4;
 export const MIN_CROP = 0.05;
 /** Longest side (px) of the canvas fed to face tracking (full frame uses more pixels). */
 export const MAX_CROP_PX = 1280;
+/** MindAR tracking input: full video resolution (face-follow does not downscale). */
+export const MAX_TRACKING_PX = 3840;
 /** Each split panel crop is shrunk toward the cell center (larger face in frame). */
 export const CROP_CENTER_FOCUS = 0.78;
 /** Slight upward nudge so heads sit nearer the vertical middle. */
@@ -138,6 +140,26 @@ export function layoutRects(layoutId) {
 /** Optional tighter crop inside each panel (legacy “zoom face” preview). */
 export function layoutRectsZoomed(layoutId) {
   return layoutCells(layoutId).map(centerRectInCell);
+}
+
+/**
+ * Full-frame size for MindAR (even dimensions, optional cap at {@link MAX_TRACKING_PX}).
+ */
+export function trackingPixelSize(videoW, videoH) {
+  const vw = videoW > 0 ? videoW : 1280;
+  const vh = videoH > 0 ? videoH : 720;
+  let cw = vw;
+  let ch = vh;
+  const scale = Math.min(1, MAX_TRACKING_PX / Math.max(cw, ch));
+  cw = Math.max(2, Math.round((cw * scale) / 2) * 2);
+  ch = Math.max(2, Math.round((ch * scale) / 2) * 2);
+  return { width: cw, height: ch };
+}
+
+/** MindAR input size for one split panel crop (higher res than display {@link cropPixelSize}). */
+export function trackingCropPixelSize(rect, videoW, videoH) {
+  const { sw, sh } = cropSourceRect(rect, videoW, videoH);
+  return trackingPixelSize(sw, sh);
 }
 
 /**

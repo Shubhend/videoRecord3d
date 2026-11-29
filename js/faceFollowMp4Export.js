@@ -9,23 +9,32 @@ function extensionFor(mimeType) {
 }
 
 export function pickFaceRecordMime(hasAudio) {
+  return pickRecordMime(hasAudio, { preferWebm: false });
+}
+
+/** @param {'mp4'|'webm'} [format] */
+export function pickRecordMime(hasAudio, { preferWebm = false } = {}) {
   if (typeof MediaRecorder === 'undefined') return '';
+  const withAudioWebm = [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ];
+  const withAudioMp4 = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=h264,aac',
+    'video/mp4',
+    ...withAudioWebm,
+  ];
+  const videoOnlyWebm = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  const videoOnlyMp4 = ['video/mp4;codecs=avc1.42E01E', 'video/mp4', ...videoOnlyWebm];
   const types = hasAudio
-    ? [
-        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-        'video/mp4;codecs=h264,aac',
-        'video/mp4',
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
-        'video/webm',
-      ]
-    : [
-        'video/mp4;codecs=avc1.42E01E',
-        'video/mp4',
-        'video/webm;codecs=vp9',
-        'video/webm;codecs=vp8',
-        'video/webm',
-      ];
+    ? preferWebm
+      ? [...withAudioWebm, ...withAudioMp4]
+      : withAudioMp4
+    : preferWebm
+      ? videoOnlyWebm
+      : videoOnlyMp4;
   for (const t of types) {
     if (MediaRecorder.isTypeSupported(t)) return t;
   }

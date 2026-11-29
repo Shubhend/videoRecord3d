@@ -7,61 +7,162 @@
 
     <style>
       * { box-sizing: border-box; }
-      body { margin: 0; font-family: system-ui, sans-serif; background: #0f1419; color: #e8ecf0; }
+      :root { --header-h: 50px; }
+      body {
+        margin: 0;
+        font-family: system-ui, sans-serif;
+        background: #0f1419;
+        color: #e8ecf0;
+        overflow: hidden;
+      }
       header {
-        padding: 10px 14px;
+        height: var(--header-h);
+        padding: 8px 14px;
         border-bottom: 1px solid #2a3544;
         font-size: 13px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
       }
-      header h1 { margin: 0 0 4px; font-size: 17px; }
-      header p { margin: 0; color: #9aa8b8; }
+      header h1 { margin: 0 0 2px; font-size: 16px; }
+      header p { margin: 0; color: #9aa8b8; font-size: 12px; }
       header a { color: #6eb5ff; }
 
       #app {
         display: grid;
-        grid-template-columns: minmax(0, 1fr) 340px;
-        gap: 12px;
-        padding: 12px;
-        align-items: start;
+        grid-template-columns: minmax(0, 1fr) clamp(280px, 32vw, 400px);
+        height: calc(100vh - var(--header-h));
+        min-height: 0;
       }
-      @media (max-width: 1000px) {
-        #app { grid-template-columns: minmax(0, 1fr); }
-      }
-      #main { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
-      #side {
-        display: flex;
-        flex-direction: column;
-        gap: 10px;
-        position: sticky;
-        top: 8px;
-        max-height: calc(100vh - 16px);
-        overflow-y: auto;
-      }
-      @media (max-width: 1000px) {
-        #side { position: static; max-height: none; }
+      @media (max-width: 960px) {
+        body { overflow: auto; }
+        #app {
+          grid-template-columns: minmax(0, 1fr);
+          height: auto;
+          min-height: calc(100vh - var(--header-h));
+        }
       }
 
-      /* ---- stage: one cell per character, sized like its crop ---- */
-      #stage-wrap { display: flex; justify-content: center; }
+      /* ---- preview column: video stage uses all remaining height ---- */
+      #preview-column {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+        background: #080b10;
+      }
+      #stage-toolbar {
+        flex: 0 0 auto;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: stretch;
+        padding: 8px 10px 0;
+      }
+      #stage-toolbar #status { flex: 1 1 220px; margin: 0; }
+      #stage-toolbar #hud {
+        flex: 1 1 180px;
+        margin: 0;
+        max-height: 64px;
+        overflow: auto;
+      }
+      #stage-wrap {
+        position: relative;
+        flex: 1 1 auto;
+        min-height: 220px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 8px 12px;
+        overflow: hidden;
+      }
       #stage {
-        width: 100%;
         display: grid;
         gap: 6px;
         grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr));
+        grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr));
+        max-width: 100%;
+        max-height: 100%;
+      }
+      #stage-controls {
+        position: absolute;
+        top: 10px;
+        right: 14px;
+        z-index: 20;
+        display: flex;
+        gap: 6px;
+      }
+      #stage-controls button {
+        padding: 4px 10px;
+        font-size: 12px;
+        background: rgba(12, 16, 22, 0.88);
+      }
+      #stage-controls button[aria-pressed="true"] { outline: 2px solid #6eb5ff; }
+      #stage-wrap:fullscreen { background: #05080c; padding: 6px; }
+      /* Model-only view: hide the video layers, keep the 3D canvas (placement / drag still work). */
+      body.model-only .lane-bg-preview,
+      body.model-only .lane-view video { visibility: hidden !important; }
+      body.model-only .lane-view {
+        background: repeating-conic-gradient(#1c2430 0% 25%, #141a23 0% 50%) 50% / 28px 28px;
       }
       #stage-empty {
-        padding: 40px 12px;
+        padding: 28px 16px;
         text-align: center;
         color: #9aa8b8;
         font-size: 13px;
         border: 1px dashed #2a3544;
         border-radius: 8px;
+        max-width: 420px;
       }
+      #setup-drawer {
+        flex: 0 0 auto;
+        border-top: 1px solid #2a3544;
+        background: #0f1419;
+      }
+      #setup-drawer > summary {
+        cursor: pointer;
+        padding: 8px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        color: #9aa8b8;
+        list-style: none;
+        user-select: none;
+      }
+      #setup-drawer > summary::-webkit-details-marker { display: none; }
+      #setup-drawer > summary::before { content: "▸ "; }
+      #setup-drawer[open] > summary::before { content: "▾ "; }
+      #setup-drawer #lanes {
+        padding: 0 10px 10px;
+        max-height: min(40vh, 360px);
+        overflow-y: auto;
+      }
+      body.tracking-active #setup-drawer:not([open]) { display: none; }
+      body.tracking-active #setup-drawer[open] #lanes {
+        max-height: min(30vh, 260px);
+      }
+
+      #side {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        height: 100%;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 8px;
+        border-left: 1px solid #2a3544;
+        background: #0c1016;
+      }
+      @media (max-width: 960px) {
+        #side { height: auto; max-height: none; border-left: none; border-top: 1px solid #2a3544; }
+      }
+
+      /* ---- stage: one cell per character ---- */
       .lane-cell {
         position: relative;
         width: 100%;
-        min-height: 240px;
-        aspect-ratio: var(--ar, 1);
+        height: 100%;
+        min-height: 0;
+        min-width: 0;
         background: #05080c;
         border: 2px solid var(--lane-color, #2a3544);
         border-radius: 8px;
@@ -93,7 +194,7 @@
         inset: 0 !important;
         width: 100% !important;
         height: 100% !important;
-        z-index: 2 !important;
+        z-index: 3 !important;
         pointer-events: none;
         background: transparent !important;
       }
@@ -208,9 +309,27 @@
       .field-label { display: block; margin: 6px 0 2px; font-size: 11px; color: #9aa8b8; }
       .hint { margin: 4px 0 0; font-size: 11px; color: #9aa8b8; }
 
-      /* ---- source video + crop overlay ---- */
-      .src-wrap { position: relative; margin-top: 6px; }
-      #src-video { display: block; width: 100%; border-radius: 6px; background: #000; }
+      /* ---- source video + crop overlay (sidebar preview) ---- */
+      .src-wrap {
+        position: relative;
+        margin-top: 6px;
+        border-radius: 6px;
+        overflow: hidden;
+        background: #000;
+        max-height: 200px;
+      }
+      #src-video {
+        display: block;
+        width: 100%;
+        max-height: 200px;
+        object-fit: contain;
+        border-radius: 6px;
+        background: #000;
+      }
+      body.tracking-active .src-wrap,
+      body.tracking-active #src-video {
+        max-height: 120px;
+      }
       #crop-overlay { position: absolute; inset: 0; pointer-events: none; }
       .crop-box {
         position: absolute;
@@ -278,15 +397,25 @@
     </header>
 
     <div id="app">
-      <main id="main">
-        <div id="stage-wrap">
-          <div id="stage"></div>
+      <section id="preview-column" aria-label="Split video preview">
+        <div id="stage-toolbar">
+          <div id="status" class="panel warn"><strong>Step 1:</strong> Upload a video</div>
+          <pre id="hud" class="hud">Idle</pre>
         </div>
-        <div id="stage-empty">Upload a recorded video to begin (right panel, step 1).</div>
-        <div id="status" class="panel warn"><strong>Step 1:</strong> Upload a video</div>
-        <pre id="hud" class="hud">Idle</pre>
-        <div id="lanes"></div>
-      </main>
+        <div id="stage-wrap">
+          <div id="stage-controls" role="toolbar" aria-label="Stage view controls">
+            <button type="button" id="btn-stage-video" class="secondary" disabled>Play video</button>
+            <button type="button" id="btn-stage-modelonly" class="secondary" aria-pressed="false" title="Hide the video and show only the model canvas, so you can place each model by hand">Model only</button>
+            <button type="button" id="btn-stage-full" class="secondary" title="Full-screen stage (Esc to exit). Drag a model to move it, wheel = scale, Alt+wheel = depth, right-drag = rotate">Full screen</button>
+          </div>
+          <div id="stage"></div>
+          <div id="stage-empty">Upload a recorded video to begin (right panel → <strong>1. Video</strong>).</div>
+        </div>
+        <details id="setup-drawer" open>
+          <summary>Character setup — models, crops, placement, voice</summary>
+          <div id="lanes"></div>
+        </details>
+      </section>
 
       <aside id="side">
         <div class="panel" id="video-panel">
@@ -316,7 +445,9 @@
           <label class="field-label" for="sel-layout">Layout</label>
           <select id="sel-layout"></select>
           <button type="button" id="btn-reset-crops" class="secondary" style="margin-top:6px;width:100%">Reset crops to layout</button>
-          <p class="hint">Face tracking uses the <strong>full uploaded video</strong>. Each panel only chooses which part of the video you see. Fine-tune panel bounds in character cards, or use <strong>Center face in this panel</strong> to zoom the preview crop.</p>
+          <label class="toggle"><input type="checkbox" id="opt-manual" /> Manual mode — no face tracking, place models by hand</label>
+          <p class="hint">Use this when tracking is unreliable. The models always show; drag them on the panel (or use <strong>Model only</strong> / <strong>Full screen</strong> above the stage) and control the video with <strong>Play video</strong>.</p>
+          <p class="hint">Each panel runs its own MindAR tracker on that crop (like face-follow). Tighten each character’s crop so the face fills the panel; use <strong>Center face in this panel</strong> when needed.</p>
           <div class="btn-row">
             <button type="button" id="btn-start" class="primary" disabled>3. Start tracking</button>
             <button type="button" id="btn-stop" class="secondary" disabled>Stop</button>
@@ -352,9 +483,9 @@
           <input type="text" id="api-base" placeholder="https://openbmb-voxcpm-demo.hf.space" autocomplete="off" />
           <div class="num-row" style="margin-top:6px">
             <label for="api-timeout">Timeout per line (s)</label>
-            <input type="number" id="api-timeout" min="10" max="900" step="10" value="180" />
+            <input type="number" id="api-timeout" min="10" max="900" step="10" value="420" />
           </div>
-          <p class="hint">Use <code>/tts-proxy</code> as base URL to go through the dev/preview proxy if the browser blocks the Space (CORS).</p>
+          <p class="hint">Use <code>/tts-proxy</code> as base URL to go through the dev/preview proxy if the browser blocks the Space (CORS). If you see a queue-busy message, the app will retry automatically — raise the timeout when the Space is overloaded. Optional: set <code>VITE_HF_TOKEN</code> in <code>.env</code> for higher Hugging Face queue limits (never commit the token).</p>
         </div>
 
         <div class="panel" id="script-panel">
@@ -388,6 +519,11 @@
             <input type="number" id="opt-gap" min="0" max="10" step="0.1" value="0.4" />
           </div>
           <p class="hint" id="play-status">Idle</p>
+          <div class="btn-row" style="margin-top:8px">
+            <button type="button" id="btn-export-mp4" class="primary" disabled>Export MP4</button>
+            <button type="button" id="btn-export-webm" class="secondary" disabled>Export WebM (HQ)</button>
+          </div>
+          <p class="hint" id="export-status">Exports split panels + models with script audio (TTS). WebM keeps VP9/Opus and higher bitrate; MP4 transcodes when needed.</p>
         </div>
       </aside>
     </div>

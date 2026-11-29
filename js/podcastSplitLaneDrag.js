@@ -2,6 +2,7 @@
  * Drag the 3D model in a split panel to update placement sliders (AR-style positioning).
  */
 import * as THREE from 'three';
+import { HUB_PLACEMENT_UNIT } from './podcastSplitConfig.js';
 
 export class PodcastLanePlacementDrag {
   /**
@@ -74,7 +75,8 @@ export class PodcastLanePlacementDrag {
   _anchorPlane() {
     const lane = this.lane;
     const cam = lane.camera;
-    const g = lane.faceAnchor?.group;
+    // Plane through the model (camera-facing): works for tracked, overlay and manual poses.
+    const g = lane.modelPivot ?? lane.trackRig ?? lane.faceAnchor?.group;
     if (!cam || !g) return null;
     g.updateWorldMatrix(true, false);
     const normal = new THREE.Vector3(0, 0, -1).transformDirection(cam.matrixWorld);
@@ -106,8 +108,6 @@ export class PodcastLanePlacementDrag {
       this._dragging = e.button === 0 && !e.shiftKey;
       this._rotating = e.button === 2 || e.shiftKey;
       this._lastHit.copy(hit);
-      this.lane.settings.followFace = false;
-      this.lane.syncModelParent();
       target.style.cursor = 'grabbing';
       return;
     }
@@ -120,8 +120,6 @@ export class PodcastLanePlacementDrag {
       this._rotating = false;
     }
     this._lastHit.copy(hit);
-    this.lane.settings.followFace = false;
-    this.lane.syncModelParent();
     target.style.cursor = 'grabbing';
   }
 
@@ -132,15 +130,19 @@ export class PodcastLanePlacementDrag {
     const p = this.lane.settings.placement;
     const delta = hit.clone().sub(this._lastHit);
     this._lastHit.copy(hit);
-    const hub = !!this.lane.hub;
-  const moveK = hub ? 5.5 : 18;
-    const rotK = hub ? 40 : 120;
+    const overlay = this.lane.isOverlayPose();
+    const rotK = overlay ? 40 : 120;
     if (this._rotating) {
       p.rotY += delta.x * rotK;
       p.rotX += delta.y * rotK;
+    } else if (overlay) {
+      // Overlay placement is metres * HUB_PLACEMENT_UNIT (x also * 2.8): follow the pointer 1:1.
+      const metres = 1 / this.lane.overlayWorldPerMetre();
+      p.posX += (delta.x * metres) / (HUB_PLACEMENT_UNIT * 2.8);
+      p.posY += (delta.y * metres) / HUB_PLACEMENT_UNIT;
     } else {
-      p.posX += delta.x * moveK;
-      p.posY += delta.y * moveK;
+      p.posX += delta.x * 18;
+      p.posY += delta.y * 18;
     }
     this.lane.applySettings();
     this.onChange(p);

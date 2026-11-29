@@ -5,7 +5,6 @@
  */
 import { listModels } from './faceFollowModelStore.js';
 import { PodcastLane } from './podcastSplitLane.js';
-import { PodcastTrackerHub } from './podcastSplitTrackerHub.js';
 import {
   LAYOUTS,
   clampCount,
@@ -19,6 +18,8 @@ import {
   centerRectInCell,
 } from './podcastSplitLayout.js';
 import {
+  DEFAULT_REF_AUDIO_URL,
+  DEFAULT_TRACKING,
   getByPath,
   newLineId,
   normalizeLaneSettings,
@@ -48,9 +49,10 @@ import {
 import {
   buildVoxCpmPayload,
   generateSpeech,
+  prepareReferenceFileData,
   resolveTtsBase,
-  uploadReferenceAudio,
 } from './podcastSplitTts.js';
+import { PodcastStageRecorder } from './podcastSplitExport.js';
 
 const $ = (id) => document.getElementById(id);
 const LANE_COLORS = ['#60a5fa', '#f472b6', '#fbbf24', '#34d399'];
@@ -79,8 +81,7 @@ let lines = scene.lines.map(toRuntimeLine);
 let models = [];
 let videoUrl = '';
 let tracking = false;
-const trackerHub = new PodcastTrackerHub();
-let timeoutSec = 180;
+let timeoutSec = 420;
 
 let genAbort = null;
 const play = { running: false, paused: false, cancel: false, pos: 0, jump: null, laneIndex: -1 };
@@ -100,7 +101,17 @@ function laneLabel(i) {
 }
 
 function toRuntimeLine(l) {
-  return { id: l.id || newLineId(), lane: l.lane, text: l.text, status: 'pending', blob: null, duration: 0, error: '' };
+  return {
+    id: l.id || newLineId(),
+    lane: l.lane,
+    text: l.text,
+    status: 'pending',
+    blob: null,
+    duration: 0,
+    error: '',
+    refNote: '',
+    queueHint: '',
+  };
 }
 
 function setStatus(title, text = '', kind = 'warn') {
@@ -195,10 +206,41 @@ function updateCellAspect(i) {
 function updateStageAspect() {
   const layout = LAYOUTS[scene.layoutId] ?? LAYOUTS.full;
   const rows = Math.ceil(scene.count / layout.cols);
-  const ar0 = cropAspect(scene.rects[0], srcVideo.videoWidth, srcVideo.videoHeight);
-  const total = (layout.cols * ar0) / rows;
-  stageEl.style.maxWidth = `calc(70vh * ${total.toFixed(3)})`;
+  stageEl.style.setProperty('--rows', String(rows));
+  const ar0 =
+    srcVideo.videoWidth > 0
+      ? cropAspect(scene.rects[0], srcVideo.videoWidth, srcVideo.videoHeight)
+      : 1;
+  const gridAspect = (layout.cols * ar0) / rows;
   laneViews.forEach((_, i) => updateCellAspect(i));
+
+  const pad = 16;
+  const availW = Math.max(120, (stageWrap?.clientWidth ?? 0) - pad);
+  const availH = Math.max(120, (stageWrap?.clientHeight ?? 0) - pad);
+  if (!availW || !availH || !srcVideo.videoWidth) {
+    stageEl.style.removeProperty('width');
+    stageEl.style.removeProperty('height');
+    stageEl.style.maxWidth = `min(100%, calc((100vh - 220px) * ${gridAspect.toFixed(3)}))`;
+    return;
+  }
+  let w = availW;
+  let h = w / gridAspect;
+  if (h > availH) {
+    h = availH;
+    w = h * gridAspect;
+  }
+  stageEl.style.width = `${Math.round(w)}px`;
+  stageEl.style.height = `${Math.round(h)}px`;
+  stageEl.style.maxWidth = '100%';
+  stageEl.style.maxHeight = '100%';
+}
+
+function syncPreviewLayout() {
+  document.body.classList.toggle('video-loaded', !!srcVideo.videoWidth);
+  document.body.classList.toggle('tracking-active', tracking);
+  updateStageAspect();
+  if (tracking) laneViews.forEach((v) => v.lane.fitLaneViewport());
+  if (typeof updateStageControls === 'function') updateStageControls();
 }
 
 function setLaneState(i, text) {
@@ -224,7 +266,7 @@ async function rebuildStage() {
   const layout = LAYOUTS[scene.layoutId] ?? LAYOUTS.full;
   stageEl.style.setProperty('--cols', String(layout.cols));
   const hasVideo = !!srcVideo.videoWidth;
-  stageWrap.hidden = !hasVideo;
+  stageEl.hidden = !hasVideo;
   stageEmpty.hidden = hasVideo;
 
   for (let i = 0; i < scene.count; i++) {
@@ -246,7 +288,7 @@ async function rebuildStage() {
     cellEl.append(viewEl, tagEl, stateEl, dragHintEl);
     stageEl.appendChild(cellEl);
 
-    const lane = new PodcastLane({ index: i, viewEl, settings: scene.lanes[i] });
+    const lane = new PodcastLane({ index: i, viewEl, settings: scene.lanes[i], onStatus: (text) => setLaneState(i, text) });
     const cardEl = buildLaneCard(i);
     lane.setPlacementDragHandler(() => {
       syncCard(cardEl, i);
@@ -264,7 +306,7 @@ async function rebuildStage() {
       cardStateEl: cardEl.querySelector('[data-f="state"]'),
     });
   }
-  updateStageAspect();
+  syncPreviewLayout();
   renderCropOverlay();
   refreshPresetSelects();
   updateButtons();
@@ -324,7 +366,7 @@ function buildLaneCard(i) {
     <details open>
       <summary>Model position and body</summary>
       <div style="margin-top:6px">
-        ${checkRow('Tilt head with tracked face (expressions always use tracking)', 'followFace')}
+        ${checkRow('Follow face (model moves with the head)', 'followFace')}
         <p class="hint">Drag the model on the video panel to move it. Wheel = scale · Alt+wheel = depth · Right-drag = rotate. Same numbers as <a href="face-follow.html" style="color:#6eb5ff">Face follow</a> (try Pos Y ≈ -13).</p>
         ${numRow('Pos X', 'placement.posX', -20, 20, 0.001)}
         ${numRow('Pos Y', 'placement.posY', -20, 20, 0.001)}
@@ -344,6 +386,25 @@ function buildLaneCard(i) {
           <button type="button" class="secondary" data-act="snap-visible">Center on screen</button>
           <button type="button" class="secondary" data-act="reset-placement">Reset position</button>
         </div>
+      </div>
+    </details>
+
+    <details open>
+      <summary>Tracking direction and sensitivity</summary>
+      <div style="margin-top:6px">
+        <p class="hint">If the model moves the opposite way to your head, press <b>Flip left / right</b> (or tick the boxes below). Works live while tracking.</p>
+        <div class="btn-row">
+          <button type="button" class="secondary" data-act="tracking-flip-x">Flip left / right</button>
+          <button type="button" class="secondary" data-act="tracking-reset">Reset tracking</button>
+        </div>
+        ${checkRow('Invert move left / right', 'tracking.invertX')}
+        ${checkRow('Invert move up / down', 'tracking.invertY')}
+        ${checkRow('Invert head turn (yaw)', 'tracking.invertYaw')}
+        ${checkRow('Invert head nod (pitch)', 'tracking.invertPitch')}
+        ${checkRow('Invert head tilt (roll)', 'tracking.invertRoll')}
+        ${numRow('Move sensitivity', 'tracking.moveGain', 0, 4, 0.05)}
+        ${numRow('Rotation sensitivity', 'tracking.rotGain', 0, 3, 0.05)}
+        ${numRow('Smoothing (0 = raw)', 'tracking.smoothing', 0, 0.95, 0.05)}
       </div>
     </details>
 
@@ -373,6 +434,10 @@ function buildLaneCard(i) {
         ${checkRow('Normalize output', 'voice.normalize')}
         ${checkRow('Denoise reference', 'voice.denoise')}
         ${checkRow('Clone from reference audio', 'voice.cloneEnabled')}
+        <label class="field-label" style="margin-top:6px">Reference audio URL</label>
+        <input type="url" data-path="voice.refAudioUrl" placeholder="https://…/reference.wav" autocomplete="off" style="width:100%" />
+        <p class="hint">Used for TTS when no file is chosen below (per character). After Generate, each line shows &quot;Voice clone (URL ref)&quot; if the reference was sent.</p>
+        <label class="field-label" style="margin-top:6px">Or upload reference file</label>
         <input type="file" data-role="ref-file" accept="audio/*" style="margin-top:6px" />
         <p class="hint" data-f="ref-name"></p>
         ${checkRow('Use reference transcript', 'voice.usePromptText')}
@@ -401,11 +466,18 @@ function syncCard(card, i) {
   fillModelSelect(card.querySelector('[data-role="model"]'), settings);
   const refName = card.querySelector('[data-f="ref-name"]');
   if (refName) {
-    refName.textContent = refBlobs[i]
-      ? `Reference: ${settings.voice.refName || 'audio'}`
-      : settings.voice.refName
-        ? `Reference "${settings.voice.refName}" is not loaded — choose the file again.`
-        : 'No reference audio.';
+    const url = settings.voice.refAudioUrl?.trim();
+    if (refBlobs[i]) {
+      refName.textContent = `Reference file: ${settings.voice.refName || 'uploaded audio'}`;
+    } else if (settings.voice.cloneEnabled && url) {
+      refName.textContent = `Reference URL: ${url}`;
+    } else if (settings.voice.refName) {
+      refName.textContent = `Reference "${settings.voice.refName}" is not loaded — choose the file again.`;
+    } else {
+      refName.textContent = settings.voice.cloneEnabled
+        ? 'No reference file — will use URL when generating.'
+        : 'Voice cloning off — style prompt only.';
+    }
   }
 }
 
@@ -446,6 +518,11 @@ function bindCard(card, i) {
       if (el.dataset.path === 'followFace') {
         laneViews[i]?.lane.syncModelParent();
       }
+      if (el.dataset.path === 'bodyParts.headOnly' && value) {
+        scene.lanes[i].bodyParts.showHead = true;
+        scene.lanes[i].bodyParts.showHair = true;
+        syncCard(card, i);
+      }
       laneViews[i]?.lane.applySettings();
       scheduleAutosave();
       return;
@@ -459,7 +536,7 @@ function bindCard(card, i) {
       renderCropOverlay();
       if (ev.type === 'change') {
         syncCard(card, i);
-        updateStageAspect();
+        syncPreviewLayout();
         restartLane(i);
         scheduleAutosave();
       }
@@ -471,7 +548,7 @@ function bindCard(card, i) {
       scene.lanes[i].modelName = el.selectedOptions[0]?.textContent ?? '';
       scheduleAutosave();
       if (laneViews[i]?.lane.running) {
-        loadLaneModel(i, { initialAutoFit: true }).catch((err) => {
+        loadLaneModel(i, { initialAutoFit: true, resetPlacement: false }).catch((err) => {
           console.error(err);
           setLaneState(i, `Model failed: ${err?.message || err}`);
         });
@@ -519,10 +596,11 @@ async function onLaneAction(i, act, card) {
         await view.lane.stop();
         setLaneState(i, 'Stopped');
         tracking = laneViews.some((v) => v.lane.running);
+        syncPreviewLayout();
         updateButtons();
         break;
       case 'model-load':
-        await loadLaneModel(i, { initialAutoFit: true });
+        await loadLaneModel(i, { initialAutoFit: true, resetPlacement: false });
         break;
       case 'auto-fit':
         view.lane.autoFitModel({ resetPlacement: false });
@@ -536,7 +614,7 @@ async function onLaneAction(i, act, card) {
         scene.rects[i] = centerRectInCell(cells[i] ?? scene.rects[i]);
         syncCard(card, i);
         renderCropOverlay();
-        updateStageAspect();
+        syncPreviewLayout();
         scheduleAutosave();
         restartLane(i);
         break;
@@ -548,11 +626,26 @@ async function onLaneAction(i, act, card) {
         scheduleAutosave();
         break;
       }
+      case 'tracking-reset': {
+        Object.assign(scene.lanes[i].tracking, { ...DEFAULT_TRACKING });
+        syncCard(card, i);
+        view.lane.applySettings();
+        scheduleAutosave();
+        break;
+      }
+      case 'tracking-flip-x': {
+        const t = scene.lanes[i].tracking;
+        t.invertX = !t.invertX;
+        t.invertYaw = !t.invertYaw;
+        t.invertRoll = !t.invertRoll;
+        syncCard(card, i);
+        scheduleAutosave();
+        break;
+      }
       case 'snap-visible': {
         scene.lanes[i].followFace = false;
-        Object.assign(scene.lanes[i].placement, { ...PODCAST_VISIBLE_PLACEMENT });
+        view.lane.ensureVisibleOnScreen({ resetPlacement: true });
         syncCard(card, i);
-        view.lane.ensureVisibleOnScreen();
         scheduleAutosave();
         setLaneState(i, 'Centered — drag the panel to fine-tune');
         break;
@@ -560,7 +653,9 @@ async function onLaneAction(i, act, card) {
       case 'ref-clear':
         refBlobs[i] = null;
         scene.lanes[i].voice.refName = '';
-        scene.lanes[i].voice.cloneEnabled = false;
+        if (!scene.lanes[i].voice.refAudioUrl?.trim()) {
+          scene.lanes[i].voice.cloneEnabled = false;
+        }
         syncCard(card, i);
         scheduleAutosave();
         break;
@@ -597,31 +692,40 @@ function ensureTrackingVideo() {
   if (play && typeof play.catch === 'function') play.catch(() => {});
 }
 
+/** Lanes that must reset their placement the next time they start (after a Manual/Tracking mode switch). */
+const pendingPlacementReset = new Set();
+
 async function startLane(i) {
   const view = laneViews[i];
   if (!view) return;
   if (!videoReady()) throw new Error('Upload a video first');
-  ensureTrackingVideo();
-  setLaneState(i, 'Starting tracking…');
+  const manual = !!scene.manualMode;
+  // Manual mode leaves the video alone: you decide when it plays (Play video button).
+  if (!manual) ensureTrackingVideo();
+  setLaneState(i, manual ? 'Starting…' : 'Starting tracking…');
   try {
-    if (!trackerHub.running) {
-      await trackerHub.start(srcVideo, { mirror: scene.mirror });
-    }
     await view.lane.start({
       sourceVideo: srcVideo,
       displayRect: scene.rects[i],
       mirror: scene.mirror,
-      hub: trackerHub,
+      hub: null,
+      manual,
     });
   } catch (err) {
-    setLaneState(i, `Tracking failed: ${err?.message || err}`);
+    setLaneState(i, `Tracking failed: ${err?.message || err} — try Manual mode`);
     throw err;
   }
   tracking = true;
+  syncPreviewLayout();
   updateButtons();
   view.lane.fitLaneViewport();
-  await loadLaneModel(i, { initialAutoFit: true });
-  view.lane.ensureVisibleOnScreen();
+  // After switching Manual <-> Tracking the old placement numbers use other units: start from that mode's default.
+  const resetPlacement = pendingPlacementReset.delete(i);
+  await loadLaneModel(i, { initialAutoFit: true, resetPlacement });
+  if (manual) {
+    setLaneState(i, `Manual · ${scene.lanes[i].modelName || 'model'} — drag it on the panel to place`);
+    return;
+  }
   if (scene.lanes[i].followFace) {
     setLaneState(i, 'Detecting face…');
     const found = await view.lane.waitForFaceDetected(8000);
@@ -630,22 +734,22 @@ async function startLane(i) {
       i,
       found
         ? `Following · ${scene.lanes[i].modelName || 'model'}`
-        : `Manual overlay — turn off Follow face or fix crop`
+        : 'No face found yet — model shown centred (it follows once a face is detected; check this panel’s crop)'
     );
   } else {
     setLaneState(i, `Manual · ${scene.lanes[i].modelName || 'model'} — use position sliders`);
   }
 }
 
-async function loadLaneModel(i, { initialAutoFit = false } = {}) {
+async function loadLaneModel(i, { initialAutoFit = true, resetPlacement = false } = {}) {
   const view = laneViews[i];
   if (!view?.lane.running) throw new Error('Start tracking first');
   setLaneState(i, 'Loading model on face…');
   try {
-    const source = await view.lane.loadModel({ initialAutoFit });
+    const source = await view.lane.loadModel({ initialAutoFit, resetPlacement });
     if (!source) return;
     const warn = view.lane.modelMissing ? ' (saved model missing, using default)' : '';
-    const mode = scene.lanes[i].followFace ? 'Head tilt on' : 'Manual';
+    const mode = scene.lanes[i].followFace ? 'Following face' : 'Manual';
     setLaneState(i, `${mode} · ${source.name}${warn} — drag panel or sliders`);
     if (view.dragHintEl) view.dragHintEl.hidden = false;
     syncCard(view.cardEl, i);
@@ -665,7 +769,20 @@ async function startTracking() {
     return;
   }
   $('btn-start').disabled = true;
-  setStatus('Step 3:', 'Starting full-frame face tracking…', 'warn');
+  if (!scene.manualMode) {
+    for (let i = 0; i < scene.lanes.length; i++) {
+      scene.lanes[i].followFace = true;
+      const card = laneViews[i]?.cardEl;
+      if (card) syncCard(card, i);
+    }
+  }
+  setStatus(
+    'Step 3:',
+    scene.manualMode
+      ? 'Starting manual overlay (no face tracking)…'
+      : 'Starting face tracking in each panel (same as face-follow)…',
+    'warn'
+  );
   let started = 0;
   for (let i = 0; i < laneViews.length; i++) {
     try {
@@ -676,6 +793,7 @@ async function startTracking() {
     }
   }
   tracking = laneViews.some((v) => v.lane.running);
+  syncPreviewLayout();
   updateButtons();
   if (started === laneViews.length) {
     setStatus('Tracking:', `${started} character${started === 1 ? '' : 's'} running`, 'ok');
@@ -688,9 +806,9 @@ async function startTracking() {
 async function stopTracking() {
   stopPlayback();
   await Promise.all(laneViews.map((v) => v.lane.stop().catch(() => {})));
-  await trackerHub.stop().catch(() => {});
   laneViews.forEach((_, i) => setLaneState(i, 'Stopped'));
   tracking = false;
+  syncPreviewLayout();
   updateButtons();
   setStatus('Stopped.', 'Press Start tracking to run again', 'warn');
   setHud('Idle');
@@ -763,7 +881,7 @@ function fillLayoutSelect() {
 function resetCrops() {
   scene.rects = layoutRects(scene.layoutId);
   laneViews.forEach((v, i) => syncCard(v.cardEl, i));
-  updateStageAspect();
+  syncPreviewLayout();
   renderCropOverlay();
   scene.rects.forEach((_, i) => restartLane(i));
   scheduleAutosave();
@@ -776,6 +894,7 @@ function syncGlobalControls() {
   $('opt-loop').checked = scene.loopVideo;
   $('opt-play-video').checked = scene.playVideo;
   $('opt-mirror').checked = scene.mirror;
+  $('opt-manual').checked = scene.manualMode;
   $('opt-gap').value = String(scene.gapSec);
   $('api-base').value = scene.apiBase;
   srcVideo.loop = scene.loopVideo;
@@ -828,7 +947,11 @@ function patchRow(line, row = rowFor(line)) {
     line.status === 'ready'
       ? `Ready · ${formatSeconds(line.duration)}`
       : { pending: 'Pending', generating: 'Generating…', error: 'Error' }[line.status] || line.status;
-  row.querySelector('[data-f="msg"]').textContent = line.status === 'error' ? line.error : '';
+  const msgEl = row.querySelector('[data-f="msg"]');
+  if (line.status === 'error') msgEl.textContent = line.error;
+  else if (line.status === 'generating' && line.queueHint) msgEl.textContent = line.queueHint;
+  else if (line.status === 'ready' && line.refNote) msgEl.textContent = line.refNote;
+  else msgEl.textContent = '';
   const genBtn = row.querySelector('[data-act="gen"]');
   genBtn.textContent = line.status === 'ready' ? 'Regenerate' : 'Generate';
   genBtn.disabled = genAbort !== null;
@@ -866,6 +989,7 @@ function invalidateAudio(line) {
   line.blob = null;
   line.duration = 0;
   line.error = '';
+  line.refNote = '';
   line.status = 'pending';
 }
 
@@ -957,18 +1081,65 @@ function audioDuration(blob) {
   });
 }
 
+/** Copy voice fields from lane cards into `scene` so Generate uses the latest URL/checkboxes. */
+function flushVoiceFromCards() {
+  laneViews.forEach((view, i) => {
+    const card = view?.cardEl;
+    if (!card) return;
+    card.querySelectorAll('[data-path^="voice."]').forEach((el) => {
+      const path = el.dataset.path;
+      if (!path) return;
+      let value;
+      if (el.type === 'checkbox') value = el.checked;
+      else if (el.type === 'number') {
+        value = Number(el.value);
+        if (el.value === '' || !Number.isFinite(value)) return;
+      } else value = el.value;
+      setByPath(scene.lanes[i], path, value);
+    });
+    const voice = scene.lanes[i].voice;
+    if (!voice.refAudioUrl?.trim() && !refBlobs[i]) {
+      voice.refAudioUrl = DEFAULT_REF_AUDIO_URL;
+    }
+    if (refBlobs[i] || voice.refAudioUrl?.trim()) {
+      voice.cloneEnabled = true;
+    }
+  });
+}
+
 /** Upload each character's reference wav once per generation run. */
+function fetchableRefAudioUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw, location.href);
+    const sameSite = location.hostname === 'video.lovetoreads.com';
+    if (!sameSite && u.hostname === 'video.lovetoreads.com') {
+      return `/ref-audio-proxy${u.pathname}${u.search}`;
+    }
+    return u.href;
+  } catch {
+    return raw;
+  }
+}
+
 async function referenceFor(laneIndex, base, signal, cache) {
   const voice = scene.lanes[laneIndex]?.voice;
-  const blob = refBlobs[laneIndex];
-  if (!voice?.cloneEnabled || !blob) return null;
+  if (!voice?.cloneEnabled) return null;
   if (!cache.has(laneIndex)) {
     cache.set(
       laneIndex,
-      uploadReferenceAudio({ base, blob, name: voice.refName || 'reference.wav', signal })
+      prepareReferenceFileData({
+        base,
+        blob: refBlobs[laneIndex],
+        url: voice.refAudioUrl,
+        name: voice.refName || 'clone_reference.wav',
+        mapFetchUrl: fetchableRefAudioUrl,
+        signal,
+      })
     );
   }
-  return cache.get(laneIndex);
+  return await cache.get(laneIndex);
 }
 
 async function generateLine(line, signal, cache) {
@@ -976,7 +1147,25 @@ async function generateLine(line, signal, cache) {
   if (!text) throw new Error('Line is empty');
   const voice = scene.lanes[line.lane].voice;
   const base = resolveTtsBase(scene.apiBase);
-  const refFile = await referenceFor(line.lane, base, signal, cache);
+  let refFile = null;
+  line.refNote = '';
+  if (voice.cloneEnabled) {
+    refFile = await referenceFor(line.lane, base, signal, cache);
+    if (!refFile) {
+      throw new Error(
+        `${laneLabel(line.lane)}: enable a reference URL or upload a WAV under Voice (VoxCPM).`
+      );
+    }
+    const uploaded = refFile?.path?.startsWith('/') ? 'uploaded to TTS' : 'reference sent';
+    const via = refBlobs[line.lane]?.size
+      ? `file · ${uploaded}`
+      : voice.refAudioUrl?.trim()
+        ? `URL · ${uploaded}`
+        : uploaded;
+    line.refNote = `Voice clone (${via}) · ${laneLabel(line.lane)}`;
+  } else {
+    line.refNote = 'Style prompt only (no clone)';
+  }
   const payload = buildVoxCpmPayload({
     text,
     prompt: voice.prompt,
@@ -987,7 +1176,19 @@ async function generateLine(line, signal, cache) {
     normalize: voice.normalize,
     denoise: voice.denoise,
   });
-  const { blob } = await generateSpeech({ base, payload, signal, timeoutMs: timeoutSec * 1000 });
+  line.queueHint = '';
+  const { blob } = await generateSpeech({
+    base,
+    payload,
+    signal,
+    timeoutMs: timeoutSec * 1000,
+    onQueueWait: ({ attempt, maxRetries, waitMs }) => {
+      line.queueHint = `Hugging Face queue busy — retrying in ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxRetries})…`;
+      patchRow(line);
+      setStatus('Space queue:', `Waiting to run VoxCPM… ${line.queueHint}`, 'warn');
+    },
+  });
+  line.queueHint = '';
   line.blob = blob;
   line.duration = await audioDuration(blob);
 }
@@ -995,6 +1196,7 @@ async function generateLine(line, signal, cache) {
 /** Generate the given lines strictly one after another. */
 async function runGenerate(targets) {
   if (genAbort || !targets.length) return;
+  flushVoiceFromCards();
   genAbort = new AbortController();
   const { signal } = genAbort;
   const cache = new Map();
@@ -1018,6 +1220,8 @@ async function runGenerate(targets) {
       await generateLine(line, signal, cache);
       line.status = 'ready';
       ok += 1;
+      if (signal.aborted) break;
+      if (targets.indexOf(line) < targets.length - 1) await sleep(2000);
     } catch (err) {
       if (signal.aborted) {
         Object.assign(line, prev);
@@ -1049,18 +1253,48 @@ function setSpeakingCell(index) {
   laneViews.forEach((v, i) => v.cellEl.classList.toggle('speaking', i === index));
 }
 
+/** During dialogue playback only the speaking lane animates; idle restores per-panel video routing. */
+function setLanesDialogueSpeaker(activeIndex) {
+  laneViews.forEach((v, i) => {
+    if (activeIndex < 0) v.lane.setExpressionDrive('normal');
+    else v.lane.setExpressionDrive(i === activeIndex ? 'dialogue' : 'silent');
+  });
+}
+
 function markCurrentRow(line) {
   linesEl.querySelectorAll('.line-row').forEach((r) => r.classList.remove('current'));
   if (line) rowFor(line)?.classList.add('current');
 }
 
-async function playSequence(indices) {
+async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4' } = {}) {
   if (play.running) return;
   const queue = indices.filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
   if (!queue.length) {
     setStatus('Nothing to play:', 'generate audio for at least one line first', 'warn');
     return;
   }
+  if (exportRecord && !tracking) {
+    setStatus('Export:', 'start tracking and load models first', 'warn');
+    return;
+  }
+  if (exportRecord && !PodcastStageRecorder.supported()) {
+    setStatus('Export not supported:', 'try Chrome or Edge', 'err');
+    return;
+  }
+
+  let stageRecorder = null;
+  if (exportRecord) {
+    const layout = LAYOUTS[scene.layoutId] ?? LAYOUTS.full;
+    stageRecorder = new PodcastStageRecorder({ format: exportFormat === 'webm' ? 'webm' : 'mp4' });
+    try {
+      await stageRecorder.start({ stageEl, laneViews, cols: layout.cols });
+    } catch (err) {
+      setStatus('Export failed:', err?.message || String(err), 'err');
+      return;
+    }
+    $('export-status').textContent = 'Recording…';
+  }
+
   play.running = true;
   play.paused = false;
   play.cancel = false;
@@ -1080,9 +1314,20 @@ async function playSequence(indices) {
       play.laneIndex = line.lane;
       markCurrentRow(line);
       setSpeakingCell(line.lane);
+      setLanesDialogueSpeaker(line.lane);
       $('play-status').textContent = `Line ${queue[play.pos] + 1}: ${laneLabel(line.lane)}`;
+      laneViews.forEach((v) => v.lane.stopAudio());
       if (!view) throw new Error('Character view is not available — rebuild the layout');
-      await view.lane.playBlob(line.blob);
+      if (stageRecorder) {
+        try {
+          await Promise.all([view.lane.playBlob(line.blob), stageRecorder.playLineAudio(line.blob)]);
+        } catch (audioErr) {
+          console.warn(audioErr);
+          await view.lane.playBlob(line.blob);
+        }
+      } else {
+        await view.lane.playBlob(line.blob);
+      }
       setSpeakingCell(-1);
       if (play.cancel) break;
       if (play.jump !== null) {
@@ -1097,10 +1342,32 @@ async function playSequence(indices) {
     console.error(err);
     setStatus('Playback error:', err?.message || String(err), 'err');
   } finally {
+    if (stageRecorder) {
+      $('export-status').textContent = 'Finishing encode…';
+      try {
+        const blob = await stageRecorder.stop();
+        if (blob) {
+          const base = safeFileName(
+            scene.videoName?.replace(/\.[^.]+$/, '') || 'podcast-split',
+            'podcast-split'
+          );
+          stageRecorder.download(blob, base);
+          const ext = stageRecorder.format === 'webm' || blob.type.includes('webm') ? 'webm' : 'mp4';
+          setStatus('Export saved:', `${base}.${ext}`, 'ok');
+        } else {
+          setStatus('Export failed:', 'no recording data', 'err');
+        }
+      } catch (err) {
+        console.error(err);
+        setStatus('Export failed:', err?.message || String(err), 'err');
+      }
+      $('export-status').textContent = 'Idle';
+    }
     play.running = false;
     play.paused = false;
     play.laneIndex = -1;
     setSpeakingCell(-1);
+    setLanesDialogueSpeaker(-1);
     markCurrentRow(null);
     if (scene.playVideo) srcVideo.pause();
     $('play-status').textContent = play.cancel ? 'Stopped' : 'Finished';
@@ -1108,10 +1375,20 @@ async function playSequence(indices) {
   }
 }
 
+async function exportDialogueVideo(format = 'mp4') {
+  const queue = lines.map((_, i) => i).filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
+  if (!queue.length) {
+    setStatus('Export:', 'generate audio for at least one script line first', 'warn');
+    return;
+  }
+  await playSequence(queue, { exportRecord: true, exportFormat: format });
+}
+
 function stopPlayback() {
   if (!play.running) return;
   play.cancel = true;
   laneViews.forEach((v) => v.lane.stopAudio());
+  setLanesDialogueSpeaker(-1);
 }
 
 async function togglePause() {
@@ -1200,7 +1477,12 @@ async function presetLoad(i, card) {
 
   const lane = laneViews[i].lane;
   if (lane.running) {
-    await loadLaneModel(i, { initialAutoFit: true });
+    const sameModel = lane.modelLoaded && lane.loadedModelId === scene.lanes[i].modelId;
+    if (sameModel) {
+      lane.applySettings();
+    } else {
+      await loadLaneModel(i, { initialAutoFit: false, resetPlacement: false });
+    }
   } else {
     lane.applySettings();
   }
@@ -1347,6 +1629,8 @@ function updateButtons() {
   $('btn-add-line').disabled = false;
 
   $('btn-play-all').disabled = play.running || !readyLines;
+  $('btn-export-mp4').disabled = play.running || !readyLines || !tracking;
+  $('btn-export-webm').disabled = play.running || !readyLines || !tracking;
   $('btn-pause').disabled = !play.running;
   $('btn-pause').textContent = play.paused ? 'Resume' : 'Pause';
   $('btn-stop-play').disabled = !play.running;
@@ -1409,6 +1693,54 @@ $('opt-mirror').addEventListener('change', (ev) => {
   scheduleAutosave();
   restartAllLanes();
 });
+$('opt-manual').addEventListener('change', (ev) => {
+  scene.manualMode = ev.target.checked;
+  scene.lanes.forEach((_, i) => pendingPlacementReset.add(i));
+  scheduleAutosave();
+  restartAllLanes();
+});
+
+/* Stage view controls: video play/pause, model-only canvas, full screen. */
+function updateStageControls() {
+  const ready = !!srcVideo.videoWidth;
+  const vBtn = $('btn-stage-video');
+  vBtn.disabled = !ready;
+  vBtn.textContent = srcVideo.paused ? 'Play video' : 'Pause video';
+  const modelOnly = document.body.classList.contains('model-only');
+  const mBtn = $('btn-stage-modelonly');
+  mBtn.setAttribute('aria-pressed', String(modelOnly));
+  mBtn.textContent = modelOnly ? 'Show video' : 'Model only';
+  $('btn-stage-full').textContent = document.fullscreenElement === stageWrap ? 'Exit full screen' : 'Full screen';
+}
+
+$('btn-stage-video').addEventListener('click', () => {
+  if (!videoReady()) return;
+  if (srcVideo.paused) {
+    srcVideo.muted = true;
+    const p = srcVideo.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } else {
+    srcVideo.pause();
+  }
+});
+$('btn-stage-modelonly').addEventListener('click', () => {
+  document.body.classList.toggle('model-only');
+  updateStageControls();
+});
+$('btn-stage-full').addEventListener('click', async () => {
+  try {
+    if (document.fullscreenElement === stageWrap) await document.exitFullscreen();
+    else await stageWrap.requestFullscreen();
+  } catch (err) {
+    setStatus('Full screen failed:', err?.message || String(err), 'warn');
+  }
+});
+document.addEventListener('fullscreenchange', () => {
+  updateStageControls();
+  syncPreviewLayout();
+});
+['play', 'pause', 'loadedmetadata', 'emptied'].forEach((name) => srcVideo.addEventListener(name, updateStageControls));
+
 $('opt-gap').addEventListener('input', (ev) => {
   const v = Number(ev.target.value);
   if (Number.isFinite(v)) scene.gapSec = Math.max(0, Math.min(10, v));
@@ -1438,6 +1770,8 @@ $('btn-clear-audio').addEventListener('click', () => {
 });
 
 $('btn-play-all').addEventListener('click', () => playSequence(lines.map((_, i) => i)));
+$('btn-export-mp4').addEventListener('click', () => exportDialogueVideo('mp4'));
+$('btn-export-webm').addEventListener('click', () => exportDialogueVideo('webm'));
 $('btn-pause').addEventListener('click', togglePause);
 $('btn-stop-play').addEventListener('click', stopPlayback);
 $('btn-prev').addEventListener('click', () => skip(-1));
@@ -1485,6 +1819,13 @@ async function init() {
   await refreshSceneSelect(getLastSceneId());
   updateButtons();
   setStatus('Step 1:', 'Upload a video', 'warn');
+  const setupDrawer = $('setup-drawer');
+  if (setupDrawer) setupDrawer.addEventListener('toggle', () => syncPreviewLayout());
+  if (typeof ResizeObserver !== 'undefined' && stageWrap) {
+    const ro = new ResizeObserver(() => syncPreviewLayout());
+    ro.observe(stageWrap);
+  }
+  window.addEventListener('resize', () => syncPreviewLayout());
 }
 
 init().catch((err) => {
