@@ -10,6 +10,15 @@ export default defineConfig({
     port: 3003,
     strictPort: true,
     allowedHosts: ['video.lovetoreads.com'],
+    // Optional same-origin route to the VoxCPM Space (podcast-split page: set API base URL to /tts-proxy).
+    // `preview` reuses this unless preview.proxy is set.
+    proxy: {
+      '/tts-proxy': {
+        target: 'https://openbmb-voxcpm-demo.hf.space',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/tts-proxy/, ''),
+      },
+    },
   },
   resolve: {
     alias: {
@@ -35,6 +44,7 @@ export default defineConfig({
         cameras: resolve(__dirname, 'cameras.html'),
         faceFollow: resolve(__dirname, 'face-follow.html'),
         record: resolve(__dirname, 'record.html'),
+        podcastSplit: resolve(__dirname, 'podcast-split.html'),
       },
       output: {
         entryFileNames: 'assets/app.[hash].js',
