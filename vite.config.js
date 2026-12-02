@@ -18,6 +18,11 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/tts-proxy/, ''),
       },
+      '/ref-audio-proxy': {
+        target: 'https://video.lovetoreads.com',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/ref-audio-proxy/, ''),
+      },
     },
   },
   resolve: {
