@@ -685,6 +685,21 @@ async function onLaneAction(i, act, card) {
 
 /* -------------------------------------------------------------- tracking */
 
+let framePumpOn = false;
+function pumpFrames() {
+  if (framePumpOn || !srcVideo.requestVideoFrameCallback) return;
+  framePumpOn = true;
+  const tick = () => {
+    if (!tracking) {
+      framePumpOn = false;
+      return;
+    }
+    laneViews.forEach((v) => v.lane.drawCropFrame());
+    srcVideo.requestVideoFrameCallback(tick);
+  };
+  srcVideo.requestVideoFrameCallback(tick);
+}
+
 function ensureTrackingVideo() {
   if (!videoReady()) return;
   srcVideo.muted = true;
@@ -719,6 +734,7 @@ async function startLane(i) {
   syncPreviewLayout();
   updateButtons();
   view.lane.fitLaneViewport();
+  pumpFrames();
   // After switching Manual <-> Tracking the old placement numbers use other units: start from that mode's default.
   const resetPlacement = pendingPlacementReset.delete(i);
   await loadLaneModel(i, { initialAutoFit: true, resetPlacement });
@@ -801,6 +817,7 @@ async function startTracking() {
     setStatus('Tracking:', `${started} of ${laneViews.length} started — see each card for details`, 'err');
   }
   setHud(`Characters: ${laneViews.length} · layout: ${LAYOUTS[scene.layoutId]?.label}`);
+  if (tracking) pumpFrames();
 }
 
 async function stopTracking() {

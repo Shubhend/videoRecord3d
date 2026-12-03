@@ -53,18 +53,18 @@ export const DEFAULT_VOICE = Object.freeze({
 
 /**
  * How the tracked face pose is applied to the model (per character).
- * MindAR's anchor can run mirrored vs the displayed video, so left/right (and turn / roll) are invertible.
+ * The view is mirrored as a whole; these stay off unless a saved scene turns them on.
  */
 export const DEFAULT_TRACKING = Object.freeze({
-  /** Face moves left in the video -> model moves left (turn off if reversed). */
-  invertX: true,
+  /** Face moves left in the video -> model moves left (turn on if reversed). */
+  invertX: false,
   invertY: false,
   /** Head turn left/right (yaw). */
-  invertYaw: true,
+  invertYaw: false,
   /** Head nod up/down (pitch). */
   invertPitch: false,
   /** Head tilt (roll). */
-  invertRoll: true,
+  invertRoll: false,
   /** Multiplies sideways / vertical movement (1 = same as face-follow). */
   moveGain: 1,
   /** Multiplies head rotation (1 = same as face-follow). */

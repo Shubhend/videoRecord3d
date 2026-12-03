@@ -102,7 +102,7 @@ test('scene and lane normalisation', () => {
   assert.equal(lane.voice.cloneEnabled, true);
   const withUrlNoClone = normalizeLaneSettings({ voice: { cloneEnabled: false, refAudioUrl: 'https://ex/a.wav' } }, 0);
   assert.equal(withUrlNoClone.voice.cloneEnabled, true);
-  assert.equal(lane.tracking.invertX, true);
+  assert.equal(lane.tracking.invertX, false);
   assert.equal(lane.tracking.moveGain, 1);
   const trk = normalizeLaneSettings({ tracking: { invertX: false, moveGain: 99, smoothing: -1 } }, 0);
   assert.equal(trk.tracking.invertX, false);

@@ -34,6 +34,7 @@ export class PodcastLanePlacementDrag {
     const target = viewEl.querySelector('canvas.lane-gl') || viewEl.querySelector('canvas:last-of-type') || viewEl;
     target.addEventListener('pointerdown', this._onDown);
     target.addEventListener('wheel', this._onWheel, { passive: false });
+    target.addEventListener('contextmenu', (this._noMenu = (e) => e.preventDefault()));
     window.addEventListener('pointermove', this._onMove);
     window.addEventListener('pointerup', this._onUp);
     window.addEventListener('pointercancel', this._onUp);
@@ -45,6 +46,7 @@ export class PodcastLanePlacementDrag {
       this._el.querySelector('canvas.lane-gl') || this._el.querySelector('canvas:last-of-type') || this._el;
     target.removeEventListener('pointerdown', this._onDown);
     target.removeEventListener('wheel', this._onWheel);
+    target.removeEventListener('contextmenu', this._noMenu);
     this._el.classList.remove('lane-drag');
     this._el = null;
     window.removeEventListener('pointermove', this._onMove);
@@ -68,6 +70,7 @@ export class PodcastLanePlacementDrag {
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 4 || rect.height < 4) return null;
     this._ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    if (this.lane._mirrorFlip) this._ndc.x = -this._ndc.x;
     this._ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     return this._ndc;
   }

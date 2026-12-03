@@ -28,7 +28,7 @@ import { PodcastLanePlacementDrag } from './podcastSplitLaneDrag.js';
  */
 const FALLBACK_UNIT_SCALE = 100;
 /** Frames the tracked anchor may sit outside the panel before the model falls back to a centred pose. */
-const OFF_VIEW_FRAMES = 20;
+const OFF_VIEW_FRAMES = 45;
 /** Target head size (m) in hub overlay after auto-fit. */
 const HUB_TARGET_HEAD_SIZE = 0.32;
 
@@ -294,7 +294,7 @@ export class PodcastLane {
 
   fitLaneViewport() {
     if (!this.renderer) return;
-    const mirror = this._mirrorFlip;
+    if (this.viewEl) this.viewEl.style.transform = this._mirrorFlip ? 'scaleX(-1)' : '';
     const fill =
       'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center center;display:block;';
     const gl = this.renderer.domElement;
@@ -307,7 +307,7 @@ export class PodcastLane {
     }
     const { mindar } = this;
     if (!mindar?.video) return;
-    mindar.video.style.cssText = `${fill}z-index:1;border:none;transform:${mirror ? 'scaleX(-1)' : 'none'};`;
+    mindar.video.style.cssText = `${fill}z-index:1;border:none;`;
     const cssCanvas = mindar.cssRenderer?.domElement;
     if (cssCanvas) cssCanvas.style.display = 'none';
     if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;';
@@ -370,10 +370,11 @@ export class PodcastLane {
       uiLoading: 'no',
       uiScanning: 'no',
       uiError: 'no',
-      disableFaceMirror: !mirror,
+      disableFaceMirror: true,
     });
     this.mindar = mindar;
     ({ renderer: this.renderer, scene: this.scene, camera: this.camera } = mindar);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.domElement.classList.add('lane-gl');
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.toneMapping = THREE.NoToneMapping;
@@ -425,7 +426,12 @@ export class PodcastLane {
 
     const w = Math.max(1, this.viewEl.clientWidth);
     const h = Math.max(1, this.viewEl.clientHeight);
-    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, premultipliedAlpha: false });
+    const renderer = new THREE.WebGLRenderer({
+      alpha: true,
+      antialias: true,
+      premultipliedAlpha: false,
+      preserveDrawingBuffer: true,
+    });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(w, h, false);
     renderer.setClearColor(0x000000, 0);
@@ -537,15 +543,7 @@ export class PodcastLane {
       const ctx = c.getContext('2d');
       ctx.imageSmoothingEnabled = !this._feedCropCanvas;
       if (!this._feedCropCanvas) ctx.imageSmoothingQuality = 'high';
-      if (this._mirrorFlip) {
-        ctx.save();
-        ctx.translate(c.width, 0);
-        ctx.scale(-1, 1);
-        ctx.drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
-        ctx.restore();
-      } else {
-        ctx.drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
-      }
+      ctx.drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
     }
     this._paintBgPreview();
   }
@@ -566,15 +564,7 @@ export class PodcastLane {
     const { sx, sy, sw, sh } = cropSourceRect(rect, v.videoWidth, v.videoHeight);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    if (this._mirrorFlip) {
-      ctx.save();
-      ctx.translate(w, 0);
-      ctx.scale(-1, 1);
-      ctx.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
-      ctx.restore();
-    } else {
-      ctx.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
-    }
+    ctx.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
   }
 
   _clearPump() {
@@ -605,9 +595,11 @@ export class PodcastLane {
     }
     try {
       this.renderer?.dispose();
+      this.renderer?.forceContextLoss?.();
     } catch {
       /* ignore */
     }
+    if (this.viewEl) this.viewEl.style.transform = '';
     this._hubUnsub?.();
     this._hubUnsub = null;
     this._feedCropCanvas = false;
@@ -774,7 +766,7 @@ export class PodcastLane {
     cam.updateWorldMatrix(true, false);
     this._viewPos.copy(pos).applyMatrix4(cam.matrixWorld).project(cam);
     const { x, y, z } = this._viewPos;
-    return Number.isFinite(x + y + z) && z > -1 && z < 1 && Math.abs(x) <= 1.4 && Math.abs(y) <= 1.4;
+    return Number.isFinite(x + y + z) && z > -1 && z < 1 && Math.abs(x) <= 4 && Math.abs(y) <= 4;
   }
 
   /**
@@ -980,14 +972,6 @@ export class PodcastLane {
 
   _onLoop() {
     if (!this.renderer || !this.scene || !this.camera) return;
-
-    if (this._feedCropCanvas && this.cropCanvas) this._drawFrame();
-
-    this._viewportFitTick += 1;
-    if (this._viewportFitTick % 4 === 0) {
-      this.fitLaneViewport();
-      if (this.hub) this._resizeRenderer();
-    }
 
     const hasFace = this._hasFaceEstimate();
     const followHub = !!(this.hub && this._follow());

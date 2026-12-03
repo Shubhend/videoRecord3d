@@ -134,12 +134,22 @@ export class PodcastStageRecorder {
       const gl = lane.renderer?.domElement;
       ctx.fillStyle = '#000';
       ctx.fillRect(x, y, cellW, cellH);
+      ctx.save();
+      if (lane._mirrorFlip) {
+        ctx.translate(x + cellW, y);
+        ctx.scale(-1, 1);
+        ctx.translate(-x, -y);
+      }
       if (bg?.width > 0) {
         ctx.drawImage(bg, 0, 0, bg.width, bg.height, x, y, cellW, cellH);
       }
       if (gl?.width > 0) {
+        if (lane.renderer && lane.scene && lane.camera) {
+          lane.renderer.render(lane.scene, lane.camera);
+        }
         ctx.drawImage(gl, 0, 0, gl.width, gl.height, x, y, cellW, cellH);
       }
+      ctx.restore();
     }
     return { width: exportW, height: exportH };
   }

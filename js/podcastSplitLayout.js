@@ -7,8 +7,8 @@ export const MAX_LANES = 4;
 export const MIN_CROP = 0.05;
 /** Longest side (px) of the canvas fed to face tracking (full frame uses more pixels). */
 export const MAX_CROP_PX = 1280;
-/** MindAR tracking input: full video resolution (face-follow does not downscale). */
-export const MAX_TRACKING_PX = 3840;
+/** Longest side (px) of the frame fed to MindAR. 1080p stays native; 4K is halved. */
+export const MAX_TRACKING_PX = 1920;
 /** Each split panel crop is shrunk toward the cell center (larger face in frame). */
 export const CROP_CENTER_FOCUS = 0.78;
 /** Slight upward nudge so heads sit nearer the vertical middle. */
