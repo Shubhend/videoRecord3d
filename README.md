@@ -8,6 +8,7 @@ Real-time 3D avatar that mirrors your movements using your webcam.
 
 ## Versions
 
+
 | File | Description |
 |------|-------------|
 | `index.html` | Face-only tracking (lighter) |
