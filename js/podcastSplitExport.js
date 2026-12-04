@@ -125,7 +125,7 @@ export class PodcastStageRecorder {
     ctx.fillRect(0, 0, exportW, exportH);
     if (cue) paintEditOverlays(ctx, exportW, exportH, cue, shot?.image, elapsed, 'behind');
 
-    const zoom = cue?.effect === 'zoom' ? 1 + Math.min(0.08, elapsed * 0.02) : 1;
+    const zoom = cue?.effect === 'zoom' ? 1 + Math.min(0.16, elapsed * 0.05) : 1;
     ctx.save();
     if (zoom !== 1) {
       ctx.translate(exportW / 2, exportH / 2);

@@ -337,29 +337,81 @@ export class PodcastLane {
   fitLaneViewport() {
     if (!this.renderer) return;
     if (this.viewEl) this.viewEl.style.transform = '';
-    const fill =
-      'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center center;display:block;';
-    const flip = this.selfieMirror() ? 'transform:scaleX(-1);' : 'transform:scaleX(1);';
     const gl = this.renderer.domElement;
     const pe = this.modelLoaded ? 'auto' : 'none';
     const cursor = this.modelLoaded ? 'grab' : 'default';
-    gl.style.cssText = `${fill}z-index:3;pointer-events:${pe};cursor:${cursor};background:transparent;opacity:1;transform:none;`;
     if (this.hub) {
+      const fill =
+        'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center center;display:block;';
+      const flip = this.selfieMirror() ? 'transform:scaleX(-1);' : 'transform:scaleX(1);';
+      gl.style.cssText = `${fill}z-index:3;pointer-events:${pe};cursor:${cursor};background:transparent;opacity:1;transform:none;`;
       if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;' + flip;
       return;
     }
-    const { mindar } = this;
-    if (!mindar?.video) return;
-    mindar.video.style.cssText = `${fill}z-index:1;border:none;${flip}`;
-    const cssCanvas = mindar.cssRenderer?.domElement;
+    // Same path as face-follow: MindAR cover-fits the video and the WebGL canvas together
+    // (and moves the face mesh with that camera). Stretching the canvas to 100% leaves the
+    // character at the old size when the device frame changes.
+    const mindar = this.mindar;
+    if (typeof mindar?._resize === 'function') {
+      try {
+        mindar._resize();
+      } catch {
+        /* window resize still reaches MindAR */
+      }
+    }
+    const video = mindar?.video;
+    if (video) {
+      video.style.zIndex = '1';
+      video.style.border = 'none';
+    }
+    gl.style.position = 'absolute';
+    gl.style.zIndex = '3';
+    gl.style.pointerEvents = pe;
+    gl.style.cursor = cursor;
+    gl.style.background = 'transparent';
+    gl.style.opacity = '1';
+    const cssCanvas = mindar?.cssRenderer?.domElement;
     if (cssCanvas) cssCanvas.style.display = 'none';
-    if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;' + flip;
+    if (this.bgPreview && video) {
+      this.bgPreview.style.position = 'absolute';
+      this.bgPreview.style.zIndex = '0';
+      this.bgPreview.style.top = video.style.top;
+      this.bgPreview.style.left = video.style.left;
+      this.bgPreview.style.width = video.style.width;
+      this.bgPreview.style.height = video.style.height;
+      this.bgPreview.style.transform = video.style.transform || '';
+    }
   }
 
   _observeViewport() {
     this._resizeObs?.disconnect();
-    this._resizeObs = new ResizeObserver(() => this.fitLaneViewport());
+    this._resizeObs = new ResizeObserver(() => this.relayout());
     this._resizeObs.observe(this.viewEl);
+  }
+
+  /** Re-cover video, face mesh, and model after the lane box changes. Do not set the camera aspect by hand. */
+  relayout() {
+    this.fitLaneViewport();
+    if (this.hub) this._resizeRenderer();
+  }
+
+  _addFaceMesh(mindar) {
+    if (!mindar?.addFaceMesh || !this.scene) return;
+    try {
+      const mesh = mindar.addFaceMesh();
+      if (!mesh) return;
+      mesh.material = new THREE.MeshBasicMaterial({
+        color: 0x9fd4ff,
+        transparent: true,
+        opacity: 0.42,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      this.scene.add(mesh);
+      this.faceMesh = mesh;
+    } catch (err) {
+      console.warn(err);
+    }
   }
 
   /** Face-follow wanted and a tracker is actually driving this lane (never in manual mode). */
@@ -451,6 +503,7 @@ export class PodcastLane {
     }
 
     this.mindar.video?.play?.().catch(() => {});
+    this._addFaceMesh(mindar);
     this._feedCropCanvas = true;
     this._everTracked = false;
     this.fitLaneViewport();
@@ -654,6 +707,7 @@ export class PodcastLane {
     this.scene = null;
     this.camera = null;
     this.faceAnchor = null;
+    this.faceMesh = null;
     this.overlayRig = null;
     this.trackRig = null;
     this._rigReady = false;
@@ -1275,6 +1329,8 @@ export class PodcastLane {
     }
 
     this.keepModelVisible();
+    // MindAR shows the mesh whenever a face is found. Keep it on until the character is fitted, then hide it.
+    if (this.faceMesh && this.modelLoaded) this.faceMesh.visible = false;
 
     if (this.hub) {
       if (this.modelLoaded) this._applyPlacement();

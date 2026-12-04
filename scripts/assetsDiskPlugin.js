@@ -521,27 +521,38 @@ async function editPlan(req, res) {
       text: line.text,
     }))),
   ].join('\n');
-  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${groq}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: 'llama-3.3-70b-versatile',
-      temperature: 0.4,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: 'You plan podcast video edits. Reply with JSON only.' },
-        { role: 'user', content: prompt },
-      ],
-    }),
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    sendJson(res, 502, { error: data?.error?.message || `Groq failed (${resp.status})` });
-    return;
+  const models = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b'];
+  let data = {};
+  let lastError = 'Groq failed';
+  for (const model of models) {
+    const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${groq}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        temperature: 0.4,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: 'You plan podcast video edits. Reply with JSON only.' },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    data = await resp.json().catch(() => ({}));
+    if (resp.ok) break;
+    lastError = data?.error?.message || `Groq failed (${resp.status})`;
+    const missing = /does not exist|not have access|decommissioned|model_not_found|model .* not found/i.test(lastError);
+    if (!missing || model === models[models.length - 1]) {
+      sendJson(res, 502, { error: lastError });
+      return;
+    }
   }
+  const content = data?.choices?.[0]?.message?.content || '';
   let parsed = {};
   try {
-    parsed = JSON.parse(data?.choices?.[0]?.message?.content || '{}');
+    const start = content.indexOf('{');
+    const end = content.lastIndexOf('}');
+    parsed = JSON.parse(start >= 0 ? content.slice(start, end + 1) : content);
   } catch {
     sendJson(res, 502, { error: 'Groq did not return JSON' });
     return;

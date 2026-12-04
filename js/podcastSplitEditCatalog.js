@@ -140,31 +140,36 @@ function fillEffect(ctx, effect, x, y, w, h, elapsed) {
   if (!effect || effect === 'none' || effect === 'zoom') return;
   ctx.save();
   if (effect === 'dim') {
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillRect(x, y, w, h);
   } else if (effect === 'warm') {
-    ctx.fillStyle = 'rgba(255,140,40,0.2)';
+    ctx.fillStyle = 'rgba(255,120,20,0.38)';
     ctx.fillRect(x, y, w, h);
   } else if (effect === 'cool') {
-    ctx.fillStyle = 'rgba(40,90,200,0.18)';
+    ctx.fillStyle = 'rgba(20,70,220,0.38)';
     ctx.fillRect(x, y, w, h);
   } else if (effect === 'flash') {
-    const a = elapsed < 0.25 ? 0.65 * (1 - elapsed / 0.25) : 0;
-    if (a > 0) {
+    const burst = elapsed < 0.4 ? 1 - elapsed / 0.4 : 0;
+    const pulse = Math.max(0, Math.sin((elapsed * Math.PI) / 0.85));
+    const a = Math.max(burst * 0.9, pulse * 0.42);
+    if (a > 0.04) {
       ctx.fillStyle = `rgba(255,255,255,${a})`;
       ctx.fillRect(x, y, w, h);
     }
   } else if (effect === 'vignette') {
-    const g = ctx.createRadialGradient(x + w / 2, y + h / 2, Math.min(w, h) * 0.3, x + w / 2, y + h / 2, Math.max(w, h) * 0.7);
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const g = ctx.createRadialGradient(cx, cy, Math.min(w, h) * 0.2, cx, cy, Math.max(w, h) * 0.72);
     g.addColorStop(0, 'rgba(0,0,0,0)');
-    g.addColorStop(1, 'rgba(0,0,0,0.55)');
+    g.addColorStop(1, 'rgba(0,0,0,0.72)');
     ctx.fillStyle = g;
     ctx.fillRect(x, y, w, h);
   } else if (effect === 'grain') {
-    ctx.globalAlpha = 0.15;
-    for (let i = 0; i < 280; i++) {
+    ctx.globalAlpha = 0.4;
+    const n = 700;
+    for (let i = 0; i < n; i++) {
       ctx.fillStyle = i % 2 ? '#fff' : '#000';
-      ctx.fillRect(x + Math.random() * w, y + Math.random() * h, 2, 2);
+      ctx.fillRect(x + Math.random() * w, y + Math.random() * h, 3, 3);
     }
   }
   ctx.restore();

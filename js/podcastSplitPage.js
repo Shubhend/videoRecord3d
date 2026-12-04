@@ -1415,13 +1415,34 @@ function applyDeviceFrame() {
     stageEl.style.width = '';
     stageEl.style.height = '';
     stageEl.style.maxWidth = '';
-    return;
+  } else {
+    const { w, h } = deviceSize(scene.edit.device);
+    stageEl.style.aspectRatio = `${w} / ${h}`;
+    stageEl.style.height = '100%';
+    stageEl.style.width = 'auto';
+    stageEl.style.maxWidth = '100%';
   }
-  const { w, h } = deviceSize(scene.edit.device);
-  stageEl.style.aspectRatio = `${w} / ${h}`;
-  stageEl.style.height = '100%';
-  stageEl.style.width = 'auto';
-  stageEl.style.maxWidth = '100%';
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      window.dispatchEvent(new Event('resize'));
+      laneViews.forEach((view) => view.lane.relayout?.());
+    });
+  });
+}
+
+function applyLiveGrade(cue, elapsed) {
+  const effect = cue?.effect;
+  if (effect === 'dim') stageEl.style.filter = 'brightness(0.62)';
+  else if (effect === 'warm') stageEl.style.filter = 'sepia(0.5) saturate(1.45)';
+  else if (effect === 'cool') stageEl.style.filter = 'hue-rotate(190deg) saturate(0.75) brightness(0.95)';
+  else stageEl.style.filter = '';
+  const zoom = effect === 'zoom' ? 1 + Math.min(0.16, elapsed * 0.05) : 1;
+  if (zoom !== 1) {
+    stageEl.style.transform = `scale(${zoom})`;
+    stageEl.style.transformOrigin = 'center center';
+  } else {
+    stageEl.style.transform = '';
+  }
 }
 
 function renderEditGrid() {
@@ -1434,8 +1455,11 @@ function renderEditGrid() {
     .join('');
   grid.innerHTML = scene.edit.cues.map((cue, i) => {
     const line = lines.find((item) => item.id === cue.lineId);
-    return `<div class="edit-row" data-i="${i}">
-      <strong>${esc(line?.text || cue.caption || `Line ${i + 1}`)}</strong>
+    const active = liveShot.cue?.lineId === cue.lineId ? ' active' : '';
+    const title = esc(line?.text || cue.caption || `Line ${i + 1}`);
+    return `<div class="edit-row${active}" data-i="${i}">
+      <span class="tl-kicker">Line ${i + 1}</span>
+      <button type="button" class="tl-title" data-act="focus">${title}</button>
       <label>Camera</label><select data-field="camera">${cameras.replace(`value="${cue.camera}"`, `value="${cue.camera}" selected`)}</select>
       <label>Caption</label><input type="text" data-field="caption" value="${esc(cue.caption)}" />
       <label>Caption position</label><select data-field="captionPos">${optionList(CAPTION_POSITIONS, cue.captionPos)}</select>
@@ -1511,14 +1535,19 @@ function startPreviewPaint() {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const elapsed = (performance.now() - liveShot.t0) / 1000;
-    const behind = liveShot.cue.overlay?.position === 'background';
+    applyLiveGrade(liveShot.cue, elapsed);
+    const grade = liveShot.cue.effect;
+    const paintCue = grade === 'dim' || grade === 'warm' || grade === 'cool'
+      ? { ...liveShot.cue, effect: 'none' }
+      : liveShot.cue;
+    const behind = paintCue.overlay?.position === 'background';
     if (behind) {
       ctx.save();
-      ctx.globalAlpha = 0.35;
-      paintEditOverlays(ctx, canvas.width, canvas.height, liveShot.cue, liveShot.image, elapsed, 'behind');
+      if (paintCue.overlay?.kind === 'image') ctx.globalAlpha = 0.35;
+      paintEditOverlays(ctx, canvas.width, canvas.height, paintCue, liveShot.image, elapsed, 'behind');
       ctx.restore();
     }
-    paintEditOverlays(ctx, canvas.width, canvas.height, liveShot.cue, liveShot.image, elapsed, 'front');
+    paintEditOverlays(ctx, canvas.width, canvas.height, paintCue, liveShot.image, elapsed, 'front');
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
@@ -1531,6 +1560,10 @@ async function showLiveCue(line) {
   liveShot.device = scene.edit.device;
   liveShot.cue = cue;
   liveShot.t0 = performance.now();
+  document.querySelectorAll('#edit-grid .edit-row').forEach((row) => {
+    const item = scene.edit?.cues?.[Number(row.dataset.i)];
+    row.classList.toggle('active', item?.lineId === line.id);
+  });
   liveShot.image = await cachedImage(cue?.overlay?.kind === 'image' ? cue.overlay.imageUrl : '');
   applyCameraCut(cue);
   startPreviewPaint();
@@ -1539,8 +1572,11 @@ async function showLiveCue(line) {
 function clearLiveCue() {
   liveShot.cue = null;
   liveShot.image = null;
+  stageEl.style.transform = '';
+  stageEl.style.filter = '';
   stageEl.classList.remove('edit-solo');
   laneViews.forEach((view) => view.cellEl.classList.remove('edit-focus'));
+  document.querySelectorAll('#edit-grid .edit-row.active').forEach((row) => row.classList.remove('active'));
 }
 
 async function pickEditAsset(i) {
@@ -1604,11 +1640,11 @@ function bindEditMode() {
     if (editOpen) {
       scene.edit = syncCues(scene.edit, lines, scene.count);
       device.value = scene.edit.device;
-      $('edit-grid').hidden = false;
+      $('edit-timeline').hidden = false;
       applyDeviceFrame();
       renderEditGrid();
     } else {
-      $('edit-grid').hidden = true;
+      $('edit-timeline').hidden = true;
       clearLiveCue();
       applyDeviceFrame();
     }
@@ -1621,6 +1657,9 @@ function bindEditMode() {
     const row = ev.target.closest?.('.edit-row');
     if (!row) return;
     readEditRow(row);
+    const i = Number(row.dataset.i);
+    const line = lines.find((item) => item.id === scene.edit.cues[i]?.lineId);
+    if (line) showLiveCue(line);
     renderEditGrid();
   });
   $('edit-grid').addEventListener('click', (ev) => {
@@ -1630,6 +1669,11 @@ function bindEditMode() {
     if (ev.target.dataset.act === 'asset') {
       readEditRow(row);
       pickEditAsset(i).catch((err) => setStatus('Asset failed:', err?.message || String(err), 'err'));
+    }
+    if (ev.target.dataset.act === 'focus') {
+      readEditRow(row);
+      const line = lines.find((item) => item.id === scene.edit.cues[i]?.lineId);
+      if (line) showLiveCue(line);
     }
     if (ev.target.dataset.act === 'preview') {
       readEditRow(row);

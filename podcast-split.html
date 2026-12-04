@@ -114,17 +114,7 @@
         pointer-events: none;
         display: none;
       }
-      #edit-grid { display: grid; gap: 8px; margin-top: 8px; }
-      #edit-grid .edit-row {
-        display: grid;
-        gap: 4px;
-        padding: 6px;
-        border: 1px solid #2a3544;
-        border-radius: 6px;
-      }
-      #edit-grid label { font-size: 11px; color: #9aa8b8; }
-      #edit-grid select, #edit-grid input[type="text"] { width: 100%; }
-      #edit-grid img { max-width: 100%; max-height: 72px; object-fit: cover; display: block; }
+      #stage-empty {
         padding: 28px 16px;
         text-align: center;
         color: #9aa8b8;
@@ -133,6 +123,65 @@
         border-radius: 8px;
         max-width: 420px;
       }
+      #edit-timeline {
+        flex: 0 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        min-height: 0;
+        max-height: 42vh;
+        padding: 8px 10px 10px;
+        border-top: 1px solid #2a3544;
+        background: #0c1016;
+      }
+      #edit-timeline[hidden] { display: none; }
+      #edit-timeline-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      #edit-timeline-bar strong { font-size: 12px; letter-spacing: 0.04em; }
+      #edit-timeline-bar label { font-size: 11px; color: #9aa8b8; }
+      #edit-timeline-bar select { width: auto; }
+      #edit-timeline-bar .hint { margin: 0; flex: 1 1 180px; }
+      #edit-grid {
+        display: flex;
+        flex-direction: row;
+        gap: 8px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 2px 2px 8px;
+      }
+      #edit-grid .edit-row {
+        flex: 0 0 230px;
+        width: 230px;
+        max-height: 34vh;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 8px;
+        border: 1px solid #2a3544;
+        border-radius: 8px;
+        background: #121820;
+      }
+      #edit-grid .edit-row.active { border-color: #6eb5ff; }
+      #edit-grid .tl-kicker { font-size: 10px; color: #6eb5ff; letter-spacing: 0.04em; }
+      #edit-grid .tl-title {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: #e8ecf0;
+        font: inherit;
+        font-weight: 650;
+        text-align: left;
+        cursor: pointer;
+      }
+      #edit-grid label { font-size: 11px; color: #9aa8b8; }
+      #edit-grid select, #edit-grid input[type="text"] { width: 100%; }
+      #edit-grid img { width: 100%; max-height: 72px; object-fit: cover; display: block; border-radius: 4px; }
       #setup-drawer {
         flex: 0 0 auto;
         border-top: 1px solid #2a3544;
@@ -441,6 +490,16 @@
           <canvas id="edit-preview"></canvas>
           <div id="stage-empty">Choose how many characters, then upload a video for the selected character (right panel).</div>
         </div>
+        <div id="edit-timeline" hidden>
+          <div id="edit-timeline-bar">
+            <strong>Timeline</strong>
+            <label for="edit-device">Device</label>
+            <select id="edit-device"></select>
+            <button type="button" id="btn-edit-plan" class="secondary" disabled>Edit video</button>
+            <p class="hint">Each block is one script line. Change the camera, caption, effect, and asset here. Export uses the device size.</p>
+          </div>
+          <div id="edit-grid"></div>
+        </div>
         <details id="setup-drawer" open>
           <summary>Character setup — models, placement, voice</summary>
           <div id="lanes"></div>
@@ -535,12 +594,8 @@
           <h3>Video editing</h3>
           <div class="btn-row">
             <button type="button" id="btn-edit-mode" class="primary" disabled>Video editing mode</button>
-            <button type="button" id="btn-edit-plan" class="secondary" disabled>Edit video</button>
           </div>
-          <label class="field-label" for="edit-device">Device</label>
-          <select id="edit-device"></select>
-          <p class="hint">Needs GROQ_API_KEY and PEXELS_API_KEY in .env. Restart the dev server after adding them. Export uses this device size while editing mode is on.</p>
-          <div id="edit-grid" hidden></div>
+          <p class="hint">Opens a timeline under the video for captions, effects, camera, and assets. Needs GROQ_API_KEY and PEXELS_API_KEY in .env. Restart the dev server after adding them.</p>
         </div>
 
         <div class="panel" id="play-panel">
