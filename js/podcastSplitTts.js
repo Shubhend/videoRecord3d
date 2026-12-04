@@ -72,14 +72,35 @@ export function fileDataFromPublicUrl(url, name = 'reference.wav') {
   };
 }
 
-function looksLikeAudio(bytes, contentType) {
+/** MIME from magic bytes. Rejects HTML and other non-audio bodies even when the URL looks right. */
+export function audioKindFromBytes(bytes, contentType) {
   const ct = String(contentType || '').toLowerCase();
-  if (ct.includes('audio') || ct.includes('octet-stream')) return true;
-  if (bytes.byteLength >= 4) {
-    const h = new Uint8Array(bytes, 0, 4);
-    if (h[0] === 0x52 && h[1] === 0x49 && h[2] === 0x46 && h[3] === 0x46) return true;
+  if (
+    ct.includes('text/html') ||
+    ct.includes('application/json') ||
+    ct.includes('text/plain') ||
+    ct.includes('text/xml')
+  ) {
+    return '';
   }
-  return bytes.byteLength > 128;
+  if (!bytes || bytes.byteLength < 12) return '';
+  const h = new Uint8Array(bytes, 0, 12);
+  const ascii = String.fromCharCode(...h);
+  if (ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WAVE') return 'audio/wav';
+  if (ascii.startsWith('ID3') || (h[0] === 0xff && (h[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
+  if (ascii.startsWith('fLaC')) return 'audio/flac';
+  if (ascii.startsWith('OggS')) return 'audio/ogg';
+  if (ascii.slice(4, 8) === 'ftyp') return 'audio/mp4';
+  return '';
+}
+
+function fileNameForAudio(name, kind) {
+  const base = String(name || 'reference').replace(/\.[a-z0-9]+$/i, '') || 'reference';
+  if (kind === 'audio/mpeg') return `${base}.mp3`;
+  if (kind === 'audio/flac') return `${base}.flac`;
+  if (kind === 'audio/ogg') return `${base}.ogg`;
+  if (kind === 'audio/mp4') return `${base}.m4a`;
+  return `${base}.wav`;
 }
 
 /**
@@ -114,15 +135,17 @@ export async function prepareReferenceFileData({
       throw new Error(`Reference fetch HTTP ${res.status}`);
     }
     const buf = await res.arrayBuffer();
-    if (!looksLikeAudio(buf, res.headers.get('content-type'))) {
+    const kind = audioKindFromBytes(buf, res.headers.get('content-type'));
+    if (!kind) {
       throw new Error('Reference URL did not return audio data');
     }
-    const wav = new Blob([buf], {
-      type: res.headers.get('content-type')?.includes('audio')
-        ? res.headers.get('content-type')
-        : 'audio/wav',
+    const wav = new Blob([buf], { type: kind });
+    return uploadReferenceAudio({
+      base,
+      blob: wav,
+      name: fileNameForAudio(name, kind),
+      signal,
     });
-    return uploadReferenceAudio({ base, blob: wav, name, signal });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
@@ -292,7 +315,12 @@ export async function uploadReferenceAudio({ base, blob, name = 'reference.wav',
   const paths = await readJson(res, 'Reference upload');
   const path = uploadPathFromResponse(paths);
   if (!path) throw new Error('Reference upload returned no file path');
-  return { ...fileDataFromPath(path), orig_name: name };
+  return {
+    ...fileDataFromPath(path),
+    orig_name: name,
+    size: blob?.size || undefined,
+    mime_type: blob?.type || 'audio/wav',
+  };
 }
 
 /** Wait for the SSE result of a queued call and return the audio URL. */

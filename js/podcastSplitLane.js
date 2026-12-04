@@ -34,6 +34,8 @@ const TRACK_HEAD_OFFSET_Y = 0.2;
 const TRACK_HEAD_OFFSET_Z = -0.5;
 /** Frames the tracked anchor may sit outside the panel before the model falls back to a centred pose. */
 const OFF_VIEW_FRAMES = 45;
+/** MindAR's face matrix already turns OpenCV's Y-down frame into Three.js with a 180° X turn. */
+const CAM_FLIP_X = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
 const HEAD_NAME_RE =
   /face|head|eye|teeth|brow|lash|mouth|tongue|ear|pupil|iris|sclera|lip|nose|cheek|facial|tooth|gem|piercing|mask/i;
 const HAIR_NAME_RE = /hair|bang|fringe|eyebrow|eyelash/i;
@@ -175,6 +177,17 @@ export class PodcastLane {
     this._trackedFit = 1;
     this._offViewFrames = 0;
     this._rigEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+    this._camInv = new THREE.Matrix4();
+    this._camPos = new THREE.Vector3();
+    this._camQuat = new THREE.Quaternion();
+    this._localQuat = new THREE.Quaternion();
+    this._userQuat = new THREE.Quaternion();
+    this._flipInv = new THREE.Quaternion();
+    this._smoothPos = new THREE.Vector3();
+    this._smoothQuat = new THREE.Quaternion();
+    this._smoothReady = false;
+    this._depthRef = null;
+    this._trackKey = '';
     this.placementDrag = null;
     this._onPlacementDragChange = null;
     this._headFollowQuat = new THREE.Quaternion();
@@ -316,25 +329,31 @@ export class PodcastLane {
     return el.clientWidth >= 8;
   }
 
+  /** Face-follow selfie mirror: video is mirrored, the 3D canvas is not. */
+  selfieMirror() {
+    return !this._mirrorFlip;
+  }
+
   fitLaneViewport() {
     if (!this.renderer) return;
-    if (this.viewEl) this.viewEl.style.transform = this._mirrorFlip ? 'scaleX(-1)' : '';
+    if (this.viewEl) this.viewEl.style.transform = '';
     const fill =
       'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center center;display:block;';
+    const flip = this.selfieMirror() ? 'transform:scaleX(-1);' : 'transform:scaleX(1);';
     const gl = this.renderer.domElement;
     const pe = this.modelLoaded ? 'auto' : 'none';
     const cursor = this.modelLoaded ? 'grab' : 'default';
-    gl.style.cssText = `${fill}z-index:3;pointer-events:${pe};cursor:${cursor};background:transparent;opacity:1;`;
+    gl.style.cssText = `${fill}z-index:3;pointer-events:${pe};cursor:${cursor};background:transparent;opacity:1;transform:none;`;
     if (this.hub) {
-      if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;';
+      if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;' + flip;
       return;
     }
     const { mindar } = this;
     if (!mindar?.video) return;
-    mindar.video.style.cssText = `${fill}z-index:1;border:none;`;
+    mindar.video.style.cssText = `${fill}z-index:1;border:none;${flip}`;
     const cssCanvas = mindar.cssRenderer?.domElement;
     if (cssCanvas) cssCanvas.style.display = 'none';
-    if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;';
+    if (this.bgPreview) this.bgPreview.style.cssText = fill + 'z-index:0;' + flip;
   }
 
   _observeViewport() {
@@ -394,7 +413,8 @@ export class PodcastLane {
       uiLoading: 'no',
       uiScanning: 'no',
       uiError: 'no',
-      disableFaceMirror: true,
+      // Face-follow mirrors the image and detects on that mirror. Skipping it turns the head the other way.
+      disableFaceMirror: !!mirror,
     });
     this.mindar = mindar;
     ({ renderer: this.renderer, scene: this.scene, camera: this.camera } = mindar);
@@ -739,19 +759,37 @@ export class PodcastLane {
    * left/right behave exactly as in Manual mode and the model can't fall out of the panel's units.
    */
   isOverlayPose() {
-    if (!this.hub) return true;
+    if (!this.hub) return !this._onFace;
     return !(this._follow() && this.hub.hasFace());
   }
 
-  /** World units per placement unit (one face width) while the model rides a tracked face, plus axis signs. */
+  /**
+   * MindAR's face anchor already scales its children by the face width (~15).
+   * Slider numbers stay in that face's own units (posY -13 is about one face down).
+   * Dividing them back out keeps the same numbers on the face instead of many screens below it.
+   */
+  _faceAnchorUnit() {
+    const e = this.faceAnchor?.group?.matrix?.elements;
+    if (!e) return 1;
+    const s = Math.hypot(e[0], e[1], e[2]);
+    return Number.isFinite(s) && s > 1e-4 ? s : 1;
+  }
+
+  /** Pointer delta (world units) per slider unit while the model rides the face, plus axis signs. */
   trackedDragUnits() {
     const t = this.settings.tracking || {};
-    const s = this._rigScale.x;
     return {
-      perUnit: Number.isFinite(s) && s > 1e-6 ? s : 1,
+      perUnit: 1,
       signX: t.invertX ? -1 : 1,
       signY: t.invertY ? -1 : 1,
     };
+  }
+
+  /** Manual overlay and face tracking use different slider units. */
+  _activePlacement() {
+    const manualPose = this.manual || !this._onFace;
+    if (manualPose && this.settings.placementManual) return this.settings.placementManual;
+    return this.settings.placement;
   }
 
   /** World units per metre of overlay placement (the fallback rig is scaled for MindAR's cm-like camera). */
@@ -769,6 +807,7 @@ export class PodcastLane {
     this._suspendRigUpdate = true;
     const rig = this.trackRig;
     if (!rig) return;
+    if (this.modelPivot && this.modelPivot.parent !== rig) rig.add(this.modelPivot);
     rig.matrix.identity();
     rig.matrixWorldNeedsUpdate = true;
     rig.updateMatrixWorld(true);
@@ -786,10 +825,9 @@ export class PodcastLane {
   }
 
   /**
-   * Per-model calibration (once per load), so any model lands on a face / in a panel regardless of its units:
-   * - tracked fit: head height = TRACK_HEAD_LOCAL face widths (the face anchor's unit is the face width).
-   * - overlay fit: VRM head fills ~45% of the panel (body hangs below, podcast shot); other models fit whole.
-   * Both keep the head centre on the pivot, so scale and position sliders never lose the model.
+   * Fit is a property of the model (and, for Manual, the camera), not of wherever the
+   * pivot happens to be parented. Measuring in world space changed the fit every load,
+   * so the same saved sliders drew the character somewhere else.
    */
   _measureFallbackFit() {
     const root = this._modelRoot();
@@ -797,47 +835,68 @@ export class PodcastLane {
     this._fallbackFit = 1;
     this._trackedFit = 1;
     this._rootAnchorPos.copy(this._rootBasePos);
-    if (!root || !cam) return;
-    const pivot = this.modelPivot;
-    if (pivot) {
-      pivot.position.set(0, 0, 0);
-      pivot.rotation.set(0, 0, 0);
-    }
-    root.updateWorldMatrix(true, true);
-    const box = new THREE.Box3().setFromObject(root);
-    if (box.isEmpty()) return;
-    const pivotPos = new THREE.Vector3();
-    if (pivot) pivotPos.setFromMatrixPosition(pivot.matrixWorld);
-    // Rig (if any) is scaled when measuring; convert back to model units.
-    const rigScale = this.trackRig ? new THREE.Vector3().setFromMatrixScale(this.trackRig.matrixWorld).x || 1 : 1;
-    const size = box.getSize(new THREE.Vector3());
-    const fullMax = Math.max(size.x, size.y, size.z, 1e-6) / rigScale;
+    if (!root) return;
 
-    let headH = 0; // head height at root scale 2
-    if (this.avatar?.vrm?.humanoid) {
-      // Head bone sits at -rootBase.y above the pivot (root scale 2); head height ~ 1.15 x (top - head bone).
-      const topAboveHead = (box.max.y - pivotPos.y) / rigScale + this._rootBasePos.y;
-      if (topAboveHead > 1e-4) {
-        headH = 1.15 * topAboveHead;
-        // Aim at the skull centre, not the neck bone.
-        this._rootAnchorPos.y -= 0.25 * topAboveHead;
+    const parent = root.parent;
+    const savedPos = root.position.clone();
+    const savedQuat = root.quaternion.clone();
+    const savedScale = root.scale.clone();
+    if (parent) parent.remove(root);
+    root.position.set(0, 0, 0);
+    root.quaternion.identity();
+    root.scale.set(1, 1, 1);
+    root.updateMatrixWorld(true, true);
+
+    const box = new THREE.Box3().setFromObject(root);
+    const size = box.isEmpty() ? new THREE.Vector3() : box.getSize(new THREE.Vector3());
+    const fullMax = Math.max(size.x, size.y, size.z, 1e-6);
+    let headH = 0;
+    const center = new THREE.Vector3();
+    let haveCenter = false;
+
+    const humanoid = this.avatar?.vrm?.humanoid;
+    const headBone = humanoid?.getNormalizedBoneNode?.('head') || humanoid?.getRawBoneNode?.('head');
+    if (headBone && !box.isEmpty()) {
+      headBone.updateWorldMatrix(true, false);
+      headBone.getWorldPosition(center);
+      haveCenter = true;
+      const topAbove = box.max.y - center.y;
+      if (topAbove > 1e-4) {
+        headH = 1.15 * topAbove;
+        center.y += 0.25 * topAbove;
       }
-    } else {
+    }
+    if (!(headH > 1e-4)) {
       const headBox = new THREE.Box3();
       root.traverse((o) => {
         if (o.isMesh && meshKind(o) === 'head') headBox.union(new THREE.Box3().setFromObject(o));
       });
-      if (!headBox.isEmpty()) headH = headBox.getSize(new THREE.Vector3()).y / rigScale;
+      if (!headBox.isEmpty()) {
+        headH = headBox.getSize(new THREE.Vector3()).y;
+        headBox.getCenter(center);
+        haveCenter = true;
+      }
+    }
+    if (!haveCenter && !box.isEmpty()) {
+      box.getCenter(center);
+      haveCenter = true;
     }
 
-    this._trackedFit = Math.min(500, Math.max(0.0005, TRACK_HEAD_LOCAL / (headH || fullMax)));
+    root.position.copy(savedPos);
+    root.quaternion.copy(savedQuat);
+    root.scale.copy(savedScale);
+    if (parent) parent.add(root);
+    root.updateMatrixWorld(true, true);
 
+    if (haveCenter) this._rootAnchorPos.copy(center).multiplyScalar(-1);
+    const ref = headH > 1e-4 ? headH : fullMax;
+    // Applied as scale = scaleMul * fit, so scaleMul 1 makes the head TRACK_HEAD_LOCAL units tall.
+    this._trackedFit = Math.min(500, Math.max(0.0005, TRACK_HEAD_LOCAL / ref));
+    if (!cam) return;
     const halfFov = (cam.fov * Math.PI) / 360;
     const viewH = 2 * HUB_OVERLAY_DEPTH * Math.tan(halfFov);
     const viewW = viewH * (cam.aspect || 1);
-    const headMode = this.avatar?.vrm?.humanoid && headH > 0;
-    const ref = headMode ? headH : fullMax;
-    const frac = headMode ? 0.45 : 0.87;
+    const frac = headH > 1e-4 && humanoid ? 0.45 : 0.87;
     this._fallbackFit = Math.min(500, Math.max(0.0005, (frac * Math.min(viewH, viewW)) / ref));
   }
   /** True when the tracked pose (camera space) projects inside (a margin around) this panel, in front of the camera. */
@@ -850,6 +909,82 @@ export class PodcastLane {
     return Number.isFinite(x + y + z) && z > -1 && z < 1 && Math.abs(x) <= 4 && Math.abs(y) <= 4;
   }
 
+  /**
+   * Copy the MindAR face pose onto the tracking rig, then apply this character's tracking settings.
+   * Position flips happen in camera space. Rotation flips the head's own turn, after removing
+   * MindAR's fixed 180° X conversion, so each checkbox changes that one axis.
+   */
+  _copyFaceMatrix(g, rig) {
+    const t = this.settings.tracking || {};
+    const cam = this.camera;
+    g.matrix.decompose(this._rigPos, this._rigQuat, this._rigScale);
+    if (!cam) {
+      rig.matrix.copy(g.matrix);
+      rig.matrixWorldNeedsUpdate = true;
+      return;
+    }
+
+    const key = [
+      t.invertX, t.invertY, t.invertYaw, t.invertPitch, t.invertRoll, t.followRotation,
+      t.moveGain, t.depthGain, t.rotGain,
+    ].join('|');
+    if (key !== this._trackKey) {
+      this._trackKey = key;
+      this._smoothReady = false;
+      this._depthRef = null;
+    }
+
+    cam.updateMatrixWorld(true, false);
+    this._camInv.copy(cam.matrixWorld).invert();
+    this._camPos.copy(this._rigPos).applyMatrix4(this._camInv);
+
+    const moveGain = Number.isFinite(Number(t.moveGain)) ? Number(t.moveGain) : 1;
+    const depthGain = Number.isFinite(Number(t.depthGain)) ? Number(t.depthGain) : 1;
+    const signX = t.invertX ? -1 : 1;
+    const signY = t.invertY ? -1 : 1;
+    if (this._depthRef == null) this._depthRef = this._camPos.z;
+    this._camPos.x *= signX * moveGain;
+    this._camPos.y *= signY * moveGain;
+    this._camPos.z = this._depthRef + (this._camPos.z - this._depthRef) * depthGain;
+    this._rigPos.copy(this._camPos).applyMatrix4(cam.matrixWorld);
+
+    this._camQuat.copy(cam.quaternion).invert();
+    this._localQuat.copy(this._camQuat).multiply(this._rigQuat);
+    if (t.followRotation !== false) {
+      this._flipInv.copy(CAM_FLIP_X).invert();
+      this._userQuat.copy(this._flipInv).multiply(this._localQuat);
+      this._rigEuler.setFromQuaternion(this._userQuat, 'YXZ');
+      const rotGain = Number.isFinite(Number(t.rotGain)) ? Number(t.rotGain) : 1;
+      const yawSign = (t.invertX ? -1 : 1) * (t.invertYaw ? -1 : 1);
+      const pitchSign = (t.invertY ? -1 : 1) * (t.invertPitch ? -1 : 1);
+      const rollSign = t.invertRoll ? -1 : 1;
+      this._rigEuler.y *= rotGain * yawSign;
+      this._rigEuler.x *= rotGain * pitchSign;
+      this._rigEuler.z *= rotGain * rollSign;
+      this._userQuat.setFromEuler(this._rigEuler);
+      this._localQuat.copy(CAM_FLIP_X).multiply(this._userQuat);
+    } else {
+      this._localQuat.copy(CAM_FLIP_X);
+    }
+    this._rigQuat.copy(cam.quaternion).multiply(this._localQuat);
+
+    const smooth = Math.min(0.95, Math.max(0, Number(t.smoothing) || 0));
+    if (smooth > 0 && this._smoothReady) {
+      const alpha = 1 - smooth;
+      this._smoothPos.lerp(this._rigPos, alpha);
+      this._smoothQuat.slerp(this._rigQuat, alpha);
+      this._rigPos.copy(this._smoothPos);
+      this._rigQuat.copy(this._smoothQuat);
+    } else {
+      this._smoothPos.copy(this._rigPos);
+      this._smoothQuat.copy(this._rigQuat);
+      this._smoothReady = true;
+    }
+
+    rig.matrix.compose(this._rigPos, this._rigQuat, this._rigScale);
+    rig.matrixWorldNeedsUpdate = true;
+  }
+
   /** Face anchor matrix is usable (no NaNs). Copying it gives left/right, depth and head size together. */
   _faceMatrixOk(m) {
     const e = m?.elements;
@@ -859,41 +994,49 @@ export class PodcastLane {
   }
 
   /**
-   * Once per frame. While a face is tracked the rig copies the face anchor itself, so the head moves
-   * left/right, in depth, and turns with the video face, and grows when the face comes closer.
-   * Otherwise the rig is the fixed overlay (Manual-mode frame) and the model stays visible.
+   * Once per frame. While a face is tracked, the rig copies the MindAR face pose
+   * (with Invert left / right applied) and the model stays a child of that rig.
+   * Otherwise the model sits on the centred overlay rig.
    */
   _updateTrackRig() {
     const rig = this.trackRig;
     const g = this.faceAnchor?.group;
-    if (!rig || !g || this._suspendRigUpdate) return;
-    rig.visible = true;
+    const pivot = this.modelPivot;
+    if (!rig || !g || !pivot || this._suspendRigUpdate) return;
 
-    const follow = !!(this._follow() && this._everTracked);
+    const follow = this._follow();
+    const detected = follow && this._hasFaceEstimate() && this._faceMatrixOk(g.matrix);
+    const holdLast = follow && this._onFace && pivot.parent === rig;
     let onFace = false;
-    if (follow && this._faceMatrixOk(g.matrix)) {
-      rig.matrix.copy(g.matrix);
+
+    if (detected || holdLast) {
+      if (pivot.parent !== rig) rig.add(pivot);
+      if (detected) this._copyFaceMatrix(g, rig);
+      g.visible = true;
+      rig.visible = true;
       onFace = true;
       const cam = this.camera;
-      if (cam) {
+      if (cam && this._faceMatrixOk(g.matrix)) {
         cam.updateWorldMatrix(true, false);
-        g.matrix.decompose(this._rigPos, this._rigQuat, this._rigScale);
-        const ndc = this._viewPos.copy(this._rigPos).applyMatrix4(cam.matrixWorld).project(cam);
-        this._noteFaceDebug(Number.isFinite(ndc.x + ndc.y), ndc.x, ndc.y);
+        g.updateWorldMatrix(true, false);
+        const ndc = this._viewPos.setFromMatrixPosition(g.matrixWorld).project(cam);
+        this._noteFaceDebug(detected && Number.isFinite(ndc.x + ndc.y), ndc.x, ndc.y);
+      } else {
+        this._noteFaceDebug(false, this._faceDebug.ndcX, this._faceDebug.ndcY);
       }
-    } else if (follow && this._onFace) {
-      // Bad frame: keep the last face pose instead of jumping back to centre.
-      onFace = true;
-      this._noteFaceDebug(false, this._faceDebug.ndcX, this._faceDebug.ndcY);
     } else {
+      if (pivot.parent !== rig) rig.add(pivot);
+      rig.visible = true;
       rig.matrix.copy(this._overlayRigMatrix());
+      rig.matrixWorldNeedsUpdate = true;
+      rig.updateMatrixWorld(true);
       this._noteFaceDebug(false, null, null);
+      this._smoothReady = false;
+      this._depthRef = null;
     }
 
     this._onFace = onFace;
     this._faceNudgeActive = onFace;
-    rig.matrixWorldNeedsUpdate = true;
-    rig.updateMatrixWorld(true);
     this._applyPlacement();
   }
 
@@ -912,12 +1055,16 @@ export class PodcastLane {
    */
   trackingReadout() {
     const d = this._faceDebug;
-    const p = this.settings.placement || {};
+    const p = this._activePlacement() || {};
     const n = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(3) : '—');
     const screen = d.ndcX == null ? '—  —' : `${n(d.ndcX)}  ${n(d.ndcY)}`;
+    const tr = this.settings.tracking || {};
+    const onOff = (v) => (v ? 'on' : 'off');
     return [
       `Video face detected: ${d.detected ? 'yes' : 'no'}`,
       `Video face on screen (x y): ${screen}`,
+      `Sideways invert: ${onOff(tr.invertX)} · up/down invert: ${onOff(tr.invertY)} · turn invert: ${onOff(tr.invertYaw)} · nod invert: ${onOff(tr.invertPitch)} · tilt invert: ${onOff(tr.invertRoll)}`,
+      `Move ${n(tr.moveGain)} · depth ${n(tr.depthGain)} · turn ${n(tr.rotGain)} · smoothing ${n(tr.smoothing)} · head rotation ${onOff(tr.followRotation !== false)}`,
       `Model following that face: ${d.detected ? 'yes' : d.following ? 'held last position' : 'centred'}`,
       `Model position (x y z): ${n(p.posX)}  ${n(p.posY)}  ${n(p.posZ)}`,
       `Model scale: ${n(p.scaleMul)}`,
@@ -942,18 +1089,28 @@ export class PodcastLane {
   /** Same as face-follow.html model pivot placement (full range). */
   _applyPlacement() {
     if (!this.modelPivot) return;
-    const p = this.settings.placement;
+    const p = this._activePlacement();
     const deg = Math.PI / 180;
     const followHub = !!(this.hub && this._follow() && this.hub.hasFace());
     if (!this.hub && this._onFace) {
-      // Head sits on the face anchor. The anchor already carries left/right, depth and turn,
-      // and its scale is the face width, so the head covers the face instead of zooming on its own.
-      this.modelPivot.position.set(0, 0.2, 0);
-      this.modelPivot.rotation.set(0, 0, 0);
+      // The anchor matrix already scales by the face width. Divide so posY -13 stays on that face.
+      // Head is pinned to the pivot and sized to the face — the same fit that makes Manual mode visible.
+      const unit = this._faceAnchorUnit();
+      this.modelPivot.position.set(
+        (Number(p.posX) || 0) / unit,
+        (Number(p.posY) || 0) / unit,
+        (Number(p.posZ) || 0) / unit
+      );
+      this.modelPivot.rotation.set(
+        (Number(p.rotX) || 0) * deg,
+        (Number(p.rotY) || 0) * deg,
+        (Number(p.rotZ) || 0) * deg
+      );
       this.modelPivot.scale.set(1, 1, 1);
       const root = this._modelRoot();
       if (root) {
-        const s = 2 * (Number(p.scaleMul) || 1) * (this._trackedFit || 1);
+        const fit = this._trackedFit > 0 ? this._trackedFit : 1;
+        const s = (Number(p.scaleMul) || 1) * fit;
         root.scale.setScalar(s);
         root.position.copy(this._rootAnchorPos).multiplyScalar(s);
       }
@@ -989,12 +1146,11 @@ export class PodcastLane {
     const root = this._modelRoot();
     if (root) {
       // Panel fit (never the tracker's own scale), so zooming the crop or the slider can't shrink the model away.
-      const fit = followHub ? 1 : this._fallbackFit;
-      const s = 2 * (p.scaleMul || 1) * fit;
+      const fit = followHub ? 1 : this._fallbackFit > 0 ? this._fallbackFit : 1;
+      const s = (Number(p.scaleMul) || 1) * fit;
       root.scale.setScalar(s);
-      // Keep the head centre exactly on the pivot whatever the scale.
-      if (followHub) root.position.copy(this._rootBasePos);
-      else root.position.copy(this._rootAnchorPos).multiplyScalar(s);
+      // Head centre stays on the pivot for this scale, so saved sliders restore the same pose.
+      root.position.copy(this._rootAnchorPos).multiplyScalar(s);
     }
     this._noteModelScreen();
   }

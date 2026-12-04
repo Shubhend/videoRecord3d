@@ -130,7 +130,7 @@ export class PodcastLanePlacementDrag {
     if (!this._dragging && !this._rotating) return;
     const hit = this._rayHit(e);
     if (!hit) return;
-    const p = this.lane.settings.placement;
+    const p = this.lane._activePlacement();
     const delta = hit.clone().sub(this._lastHit);
     this._lastHit.copy(hit);
     const overlay = this.lane.isOverlayPose();
@@ -167,7 +167,7 @@ export class PodcastLanePlacementDrag {
   _onWheel(e) {
     if (!this.enabled || !this.lane.modelLoaded) return;
     e.preventDefault();
-    const p = this.lane.settings.placement;
+    const p = this.lane._activePlacement();
     const step = e.deltaY > 0 ? -1 : 1;
     if (e.altKey) {
       p.posZ += step * 0.15;

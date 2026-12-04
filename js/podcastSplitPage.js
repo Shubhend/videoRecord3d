@@ -1,21 +1,16 @@
 /**
- * Podcast split page: upload a recorded video, split it into 1..4 character regions, run face
- * tracking + a 3D model per region, generate each character's speech one line at a time
- * (VoxCPM Gradio API) and play the dialogue back with lip-sync.
+ * Podcast split page: one uploaded video per character (1..4), face tracking + a 3D model on
+ * each video, speech one line at a time (VoxCPM), then merge the panels into one video.
  */
 import { listModels } from './faceFollowModelStore.js';
 import { PodcastLane } from './podcastSplitLane.js';
 import {
   LAYOUTS,
   clampCount,
-  clampRect,
-  cropAspect,
   defaultLayoutId,
   isLayoutId,
   layoutIdsForCount,
   layoutRects,
-  layoutCells,
-  centerRectInCell,
 } from './podcastSplitLayout.js';
 import {
   DEFAULT_REF_AUDIO_URL,
@@ -64,8 +59,12 @@ const statusEl = $('status');
 const hudEl = $('hud');
 const lanesEl = $('lanes');
 const linesEl = $('lines');
-const srcVideo = $('src-video');
-const cropOverlay = $('crop-overlay');
+const laneVideoBin = $('lane-video-bin');
+const laneVideoPark = $('lane-video-park');
+/** Which character's upload, preview, and mirror are on screen. */
+let activeVideoLane = 0;
+/** Full frame of each character's own video. Panels are arranged by layout, not cropped from one clip. */
+const FULL_FRAME = { x: 0, y: 0, w: 1, h: 1 };
 
 /* ------------------------------------------------------------------ state */
 
@@ -79,7 +78,8 @@ let laneViews = [];
 /** Dialogue lines with runtime fields (status, blob, duration, error). */
 let lines = scene.lines.map(toRuntimeLine);
 let models = [];
-let videoUrl = '';
+/** Per character: { video, url, name }. The element stays alive across stage rebuilds. */
+let laneSources = [];
 let tracking = false;
 let timeoutSec = 420;
 
@@ -123,8 +123,55 @@ function setHud(text) {
   hudEl.textContent = text;
 }
 
-function videoReady() {
-  return !!srcVideo.videoWidth && srcVideo.readyState >= 2;
+function laneVideoEl(i) {
+  return laneSources[i]?.video ?? null;
+}
+
+function laneVideoReady(i) {
+  const video = laneVideoEl(i);
+  return !!video && video.videoWidth > 0 && video.readyState >= 2;
+}
+
+function anyVideoReady() {
+  for (let i = 0; i < scene.count; i++) if (laneVideoReady(i)) return true;
+  return false;
+}
+
+function allVideosReady() {
+  if (!scene.count) return false;
+  for (let i = 0; i < scene.count; i++) if (!laneVideoReady(i)) return false;
+  return true;
+}
+
+function eachReadyVideo(fn) {
+  for (let i = 0; i < scene.count; i++) {
+    const video = laneVideoEl(i);
+    if (video?.videoWidth) fn(video, i);
+  }
+}
+
+function ensureLaneSource(i) {
+  if (!laneSources[i]) {
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.loop = scene.loopVideo;
+    video.setAttribute('playsinline', '');
+    video.addEventListener('play', updateStageControls);
+    video.addEventListener('pause', updateStageControls);
+    laneSources[i] = { video, url: '', name: '' };
+  }
+  laneSources[i].video.loop = scene.loopVideo;
+  return laneSources[i];
+}
+
+function trimLaneSources(count) {
+  while (laneSources.length > count) {
+    const extra = laneSources.pop();
+    if (extra?.url) URL.revokeObjectURL(extra.url);
+    extra?.video?.remove();
+  }
 }
 
 function sleep(ms) {
@@ -168,58 +215,177 @@ function scheduleAutosave() {
   }, 400);
 }
 
-/* ------------------------------------------------------------- video/crop */
-
-function renderCropOverlay() {
-  cropOverlay.innerHTML = '';
-  if (!srcVideo.videoWidth) return;
-  scene.rects.forEach((rect, i) => {
-    const box = document.createElement('div');
-    box.className = 'crop-box';
-    box.style.setProperty('--lane-color', laneColor(i));
-    box.style.left = `${rect.x * 100}%`;
-    box.style.top = `${rect.y * 100}%`;
-    box.style.width = `${rect.w * 100}%`;
-    box.style.height = `${rect.h * 100}%`;
-    const tag = document.createElement('span');
-    tag.textContent = laneLabel(i);
-    box.appendChild(tag);
-    cropOverlay.appendChild(box);
-  });
-}
+/* ------------------------------------------------------------- per-lane video */
 
 function updateVideoHint() {
   const hint = $('video-hint');
-  if (srcVideo.videoWidth) {
-    hint.textContent = `${scene.videoName || 'video'} · ${srcVideo.videoWidth}x${srcVideo.videoHeight} · ${formatSeconds(srcVideo.duration)}`;
-  } else if (scene.videoName) {
-    hint.textContent = `Scene was saved with "${scene.videoName}" — upload it again.`;
-  } else {
-    hint.textContent = 'No video loaded.';
+  if (!hint) return;
+  const parts = [];
+  for (let i = 0; i < scene.count; i++) {
+    const video = laneVideoEl(i);
+    const saved = scene.lanes[i]?.videoName || '';
+    if (video?.videoWidth) {
+      parts.push(`${laneLabel(i)}: ${saved || 'video'} ${video.videoWidth}x${video.videoHeight}`);
+    } else if (saved) {
+      parts.push(`${laneLabel(i)}: re-upload "${saved}"`);
+    } else {
+      parts.push(`${laneLabel(i)}: no video`);
+    }
   }
+  hint.textContent = parts.length
+    ? `Selected: ${parts[activeVideoLane] || laneLabel(activeVideoLane)}. ${parts.join(' · ')}`
+    : 'Choose a character, then upload its video.';
+}
+
+function videoChoiceLabel(i) {
+  const saved = scene.lanes[i]?.videoName || '';
+  if (laneVideoReady(i) && saved) return `${laneLabel(i)} · ${saved}`;
+  if (saved) return `${laneLabel(i)} · re-upload`;
+  return laneLabel(i);
+}
+
+function fillVideoCharacterSelect() {
+  const select = $('sel-video-character');
+  if (!select) return;
+  if (activeVideoLane >= scene.count) activeVideoLane = Math.max(0, scene.count - 1);
+  select.innerHTML = '';
+  for (let i = 0; i < scene.count; i++) {
+    const opt = document.createElement('option');
+    opt.value = String(i);
+    opt.textContent = videoChoiceLabel(i);
+    select.appendChild(opt);
+  }
+  select.value = String(activeVideoLane);
+}
+
+function mountLaneVideoRows() {
+  if (!laneVideoBin) return;
+  if (activeVideoLane >= scene.count) activeVideoLane = 0;
+  for (let n = 0; n < laneSources.length; n++) laneSources[n]?.video?.remove();
+  laneVideoBin.innerHTML = '';
+  if (laneVideoPark) laneVideoPark.innerHTML = '';
+  fillVideoCharacterSelect();
+
+  for (let n = 0; n < scene.count; n++) {
+    if (n === activeVideoLane) continue;
+    const parked = ensureLaneSource(n);
+    parked.video.controls = false;
+    parked.video.style.cssText = 'width:2px;height:2px;opacity:0;position:absolute;pointer-events:none;';
+    laneVideoPark?.appendChild(parked.video);
+  }
+
+  const i = activeVideoLane;
+  const slot = ensureLaneSource(i);
+  const row = document.createElement('div');
+  row.className = 'lane-video-row';
+
+  const title = document.createElement('div');
+  title.style.color = laneColor(i);
+  title.style.fontWeight = '600';
+  title.dataset.laneLabel = String(i);
+  title.textContent = laneLabel(i);
+
+  const file = document.createElement('input');
+  file.type = 'file';
+  file.accept = 'video/*';
+  file.style.marginTop = '4px';
+  file.addEventListener('change', (ev) => {
+    const picked = ev.target.files?.[0];
+    if (!picked) return;
+    loadLaneVideo(i, picked).catch((err) => {
+      console.error(err);
+      setStatus('Video error:', err?.message || String(err), 'err');
+    });
+  });
+
+  const mirror = document.createElement('label');
+  mirror.className = 'toggle';
+  const mirrorInput = document.createElement('input');
+  mirrorInput.type = 'checkbox';
+  mirrorInput.checked = !!scene.lanes[i]?.mirror;
+  mirrorInput.addEventListener('change', () => {
+    scene.lanes[i].mirror = mirrorInput.checked;
+    scheduleAutosave();
+    if (laneViews[i]?.lane.running) restartLane(i);
+  });
+  mirror.append(mirrorInput, document.createTextNode(' Show as recorded'));
+
+  slot.video.controls = true;
+  slot.video.muted = true;
+  slot.video.playsInline = true;
+  slot.video.loop = scene.loopVideo;
+  const previewFlip = scene.lanes[i]?.mirror ? 'scaleX(1)' : 'scaleX(-1)';
+  slot.video.style.cssText = `width:100%;max-height:160px;background:#000;display:block;margin-top:4px;transform:${previewFlip}`;
+
+  row.append(title, file, slot.video, mirror);
+  laneVideoBin.appendChild(row);
+  updateVideoHint();
+}
+
+async function loadLaneVideo(i, file) {
+  const wasRunning = !!laneViews[i]?.lane.running;
+  if (wasRunning) await laneViews[i].lane.stop();
+  tracking = laneViews.some((v) => v.lane.running);
+  const slot = ensureLaneSource(i);
+  if (slot.url) URL.revokeObjectURL(slot.url);
+  slot.url = URL.createObjectURL(file);
+  slot.name = file.name;
+  scene.lanes[i].videoName = file.name;
+  scene.videoName = scene.lanes.map((lane) => lane.videoName).filter(Boolean).join(', ');
+  slot.video.loop = scene.loopVideo;
+  slot.video.src = slot.url;
+  await new Promise((resolve, reject) => {
+    const cleanup = () => {
+      slot.video.removeEventListener('loadeddata', onOk);
+      slot.video.removeEventListener('error', onErr);
+    };
+    const onOk = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      cleanup();
+      reject(new Error(`${file.name} could not be played in this browser`));
+    };
+    slot.video.addEventListener('loadeddata', onOk);
+    slot.video.addEventListener('error', onErr);
+  });
+  updateVideoHint();
+  fillVideoCharacterSelect();
+  syncPreviewLayout();
+  scheduleAutosave();
+  updateButtons();
+  const missing = scene.count - laneSources.slice(0, scene.count).filter((_, idx) => laneVideoReady(idx)).length;
+  if (missing > 0) {
+    setStatus('Video loaded:', `${file.name}. Select the next character to upload its video.`, 'ok');
+  } else {
+    setStatus('Videos ready:', 'choose models, then start tracking. Export merges the panels.', 'ok');
+  }
+  if (wasRunning && laneVideoReady(i)) await startLane(i);
 }
 
 function updateCellAspect(i) {
   const view = laneViews[i];
   if (!view) return;
-  view.cellEl.style.setProperty('--ar', String(cropAspect(scene.rects[i], srcVideo.videoWidth, srcVideo.videoHeight)));
+  const video = laneVideoEl(i);
+  const ar = video?.videoWidth ? video.videoWidth / video.videoHeight : 16 / 9;
+  view.cellEl.style.setProperty('--ar', String(ar));
 }
 
 function updateStageAspect() {
   const layout = LAYOUTS[scene.layoutId] ?? LAYOUTS.full;
   const rows = Math.ceil(scene.count / layout.cols);
   stageEl.style.setProperty('--rows', String(rows));
-  const ar0 =
-    srcVideo.videoWidth > 0
-      ? cropAspect(scene.rects[0], srcVideo.videoWidth, srcVideo.videoHeight)
-      : 1;
+  let ar0 = 16 / 9;
+  const first = laneVideoEl(0);
+  if (first?.videoWidth) ar0 = first.videoWidth / first.videoHeight;
   const gridAspect = (layout.cols * ar0) / rows;
   laneViews.forEach((_, i) => updateCellAspect(i));
 
   const pad = 16;
   const availW = Math.max(120, (stageWrap?.clientWidth ?? 0) - pad);
   const availH = Math.max(120, (stageWrap?.clientHeight ?? 0) - pad);
-  if (!availW || !availH || !srcVideo.videoWidth) {
+  if (!availW || !availH || !anyVideoReady()) {
     stageEl.style.removeProperty('width');
     stageEl.style.removeProperty('height');
     stageEl.style.maxWidth = `min(100%, calc((100vh - 220px) * ${gridAspect.toFixed(3)}))`;
@@ -238,7 +404,7 @@ function updateStageAspect() {
 }
 
 function syncPreviewLayout() {
-  document.body.classList.toggle('video-loaded', !!srcVideo.videoWidth);
+  document.body.classList.toggle('video-loaded', anyVideoReady());
   document.body.classList.toggle('tracking-active', tracking);
   updateStageAspect();
   if (tracking) laneViews.forEach((v) => v.lane.fitLaneViewport());
@@ -267,7 +433,7 @@ async function rebuildStage() {
 
   const layout = LAYOUTS[scene.layoutId] ?? LAYOUTS.full;
   stageEl.style.setProperty('--cols', String(layout.cols));
-  const hasVideo = !!srcVideo.videoWidth;
+  const hasVideo = anyVideoReady();
   stageEl.hidden = !hasVideo;
   stageEmpty.hidden = hasVideo;
 
@@ -309,7 +475,7 @@ async function rebuildStage() {
     });
   }
   syncPreviewLayout();
-  renderCropOverlay();
+  mountLaneVideoRows();
   refreshPresetSelects();
   updateButtons();
 }
@@ -353,23 +519,27 @@ function buildLaneCard(i) {
     <div class="btn-row"><button type="button" class="primary" data-act="model-load" disabled>Load model</button></div>
 
     <details open>
-      <summary>Crop (% of video)</summary>
-      <div class="grid2" style="margin-top:6px">
-        <div class="num-row"><label>X</label><input type="number" data-crop="x" min="0" max="95" step="1" /></div>
-        <div class="num-row"><label>Y</label><input type="number" data-crop="y" min="0" max="95" step="1" /></div>
-        <div class="num-row"><label>Width</label><input type="number" data-crop="w" min="5" max="100" step="1" /></div>
-        <div class="num-row"><label>Height</label><input type="number" data-crop="h" min="5" max="100" step="1" /></div>
-      </div>
-      <div class="btn-row">
-        <button type="button" class="secondary" data-act="crop-center">Center face in this panel</button>
-      </div>
-    </details>
-
-    <details open>
       <summary>Model position and body</summary>
       <div style="margin-top:6px">
         ${checkRow('Follow face (model covers the video face)', 'followFace')}
-        <p class="hint">On: the head follows the video face left, right and in depth, turns with it, and stays the size of that face. Scale is the only size control. Off: place the model by hand (drag, wheel).</p>
+        <p class="hint">On: the head stays on the video face. Off: place the model by hand (drag, wheel).</p>
+        <details open>
+          <summary>Tracking direction</summary>
+          <div style="margin-top:6px">
+            ${checkRow('Invert left / right', 'tracking.invertX')}
+            ${checkRow('Invert up / down', 'tracking.invertY')}
+            ${checkRow('Follow head rotation', 'tracking.followRotation')}
+            ${checkRow('Invert head turn', 'tracking.invertYaw')}
+            ${checkRow('Invert nod', 'tracking.invertPitch')}
+            ${checkRow('Invert tilt', 'tracking.invertRoll')}
+            ${numRow('Move amount', 'tracking.moveGain', 0, 4, 0.05)}
+            ${numRow('Depth amount', 'tracking.depthGain', 0, 4, 0.05)}
+            ${numRow('Turn amount', 'tracking.rotGain', 0, 3, 0.05)}
+            ${numRow('Smoothing', 'tracking.smoothing', 0, 0.95, 0.01)}
+            <p class="hint">Left/right reverses the slide and the turn. Up/down reverses the slide and the nod. Head turn, nod and tilt each reverse that rotation again, so you can fix one axis. Move, depth and turn amounts use 1 for full tracking and 0 to hold that axis still. The numbers under this list show the values the model is using.</p>
+            <button type="button" class="secondary" data-act="tracking-reset">Reset tracking</button>
+          </div>
+        </details>
         <pre data-f="track" style="white-space:pre-wrap;margin:6px 0;font-size:11px;line-height:1.45;color:#c5d4e8">No tracking data yet. Press Start tracking.</pre>
         ${numRow('Pos X', 'placement.posX', -20, 20, 0.001)}
         ${numRow('Pos Y', 'placement.posY', -20, 20, 0.001)}
@@ -435,17 +605,21 @@ function buildLaneCard(i) {
   return card;
 }
 
+/** Manual mode edits placementManual. Face tracking edits placement. The card paths stay `placement.*`. */
+function storedSettingsPath(path) {
+  if (scene.manualMode && typeof path === 'string' && path.startsWith('placement.')) {
+    return `placementManual.${path.slice('placement.'.length)}`;
+  }
+  return path;
+}
+
 /** Push current settings into the card's inputs. */
 function syncCard(card, i) {
   const settings = scene.lanes[i];
   card.querySelectorAll('[data-path]').forEach((el) => {
-    const v = getByPath(settings, el.dataset.path);
+    const v = getByPath(settings, storedSettingsPath(el.dataset.path));
     if (el.type === 'checkbox') el.checked = !!v;
     else el.value = v ?? '';
-  });
-  const rect = scene.rects[i];
-  card.querySelectorAll('[data-crop]').forEach((el) => {
-    el.value = String(Math.round(rect[el.dataset.crop] * 1000) / 10);
   });
   fillModelSelect(card.querySelector('[data-role="model"]'), settings);
   const refName = card.querySelector('[data-f="ref-name"]');
@@ -497,7 +671,7 @@ function bindCard(card, i) {
         value = Number(el.value);
         if (el.value === '' || !Number.isFinite(value)) return;
       } else value = el.value;
-      if (!setByPath(scene.lanes[i], el.dataset.path, value)) return;
+      if (!setByPath(scene.lanes[i], storedSettingsPath(el.dataset.path), value)) return;
       if (el.dataset.path === 'label') onLabelChanged(i);
       if (el.dataset.path === 'followFace') {
         laneViews[i]?.lane.syncModelParent();
@@ -509,21 +683,6 @@ function bindCard(card, i) {
       }
       laneViews[i]?.lane.applySettings();
       scheduleAutosave();
-      return;
-    }
-
-    if (el.dataset.crop) {
-      const pct = Number(el.value);
-      if (el.value === '' || !Number.isFinite(pct)) return;
-      const rect = { ...scene.rects[i], [el.dataset.crop]: pct / 100 };
-      scene.rects[i] = clampRect(rect);
-      renderCropOverlay();
-      if (ev.type === 'change') {
-        syncCard(card, i);
-        syncPreviewLayout();
-        restartLane(i);
-        scheduleAutosave();
-      }
       return;
     }
 
@@ -565,7 +724,10 @@ function onLabelChanged(i) {
     const opt = sel.options[i];
     if (opt) opt.textContent = label;
   });
-  renderCropOverlay();
+  const title = laneVideoBin?.querySelector(`[data-lane-label="${i}"]`);
+  if (title) title.textContent = label;
+  fillVideoCharacterSelect();
+  updateVideoHint();
 }
 
 async function onLaneAction(i, act, card) {
@@ -593,18 +755,9 @@ async function onLaneAction(i, act, card) {
         scheduleAutosave();
         setLaneState(i, `Tracking · ${scene.lanes[i].modelName || 'model'} (auto-fit)`);
         break;
-      case 'crop-center': {
-        const cells = layoutCells(scene.layoutId);
-        scene.rects[i] = centerRectInCell(cells[i] ?? scene.rects[i]);
-        syncCard(card, i);
-        renderCropOverlay();
-        syncPreviewLayout();
-        scheduleAutosave();
-        restartLane(i);
-        break;
-      }
       case 'reset-placement': {
-        Object.assign(scene.lanes[i].placement, { ...PODCAST_DEFAULT_PLACEMENT });
+        const target = scene.manualMode ? scene.lanes[i].placementManual : scene.lanes[i].placement;
+        Object.assign(target, scene.manualMode ? { ...PODCAST_VISIBLE_PLACEMENT } : { ...PODCAST_DEFAULT_PLACEMENT });
         syncCard(card, i);
         view.lane.applySettings();
         scheduleAutosave();
@@ -671,7 +824,7 @@ async function onLaneAction(i, act, card) {
 
 let framePumpOn = false;
 function pumpFrames() {
-  if (framePumpOn || !srcVideo.requestVideoFrameCallback) return;
+  if (framePumpOn) return;
   framePumpOn = true;
   const tick = () => {
     if (!tracking) {
@@ -679,34 +832,32 @@ function pumpFrames() {
       return;
     }
     laneViews.forEach((v) => v.lane.drawCropFrame());
-    srcVideo.requestVideoFrameCallback(tick);
+    requestAnimationFrame(tick);
   };
-  srcVideo.requestVideoFrameCallback(tick);
+  requestAnimationFrame(tick);
 }
 
 function ensureTrackingVideo() {
-  if (!videoReady()) return;
-  srcVideo.muted = true;
-  const play = srcVideo.play();
-  if (play && typeof play.catch === 'function') play.catch(() => {});
+  eachReadyVideo((video) => {
+    video.muted = true;
+    video.loop = scene.loopVideo;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => {});
+  });
 }
-
-/** Lanes that must reset their placement the next time they start (after a Manual/Tracking mode switch). */
-const pendingPlacementReset = new Set();
 
 async function startLane(i) {
   const view = laneViews[i];
   if (!view) return;
-  if (!videoReady()) throw new Error('Upload a video first');
+  if (!laneVideoReady(i)) throw new Error(`Upload a video for ${laneLabel(i)}`);
   const manual = !!scene.manualMode;
-  // Manual mode leaves the video alone: you decide when it plays (Play video button).
   if (!manual) ensureTrackingVideo();
   setLaneState(i, manual ? 'Starting…' : 'Starting tracking…');
   try {
     await view.lane.start({
-      sourceVideo: srcVideo,
-      displayRect: scene.rects[i],
-      mirror: scene.mirror,
+      sourceVideo: laneVideoEl(i),
+      displayRect: FULL_FRAME,
+      mirror: !!scene.lanes[i].mirror,
       hub: null,
       manual,
     });
@@ -719,9 +870,7 @@ async function startLane(i) {
   updateButtons();
   view.lane.fitLaneViewport();
   pumpFrames();
-  // After switching Manual <-> Tracking the old placement numbers use other units: start from that mode's default.
-  const resetPlacement = pendingPlacementReset.delete(i);
-  await loadLaneModel(i, { initialAutoFit: true, resetPlacement });
+  await loadLaneModel(i, { initialAutoFit: true, resetPlacement: false });
   if (manual) {
     setLaneState(i, `Manual · ${scene.lanes[i].modelName || 'model'} — drag it on the panel to place`);
     return;
@@ -764,8 +913,8 @@ async function loadLaneModel(i, { initialAutoFit = true, resetPlacement = false 
 }
 
 async function startTracking() {
-  if (!videoReady()) {
-    setStatus('Step 1:', 'Upload a video first', 'warn');
+  if (!allVideosReady()) {
+    setStatus('Step 1:', 'Choose the character count, then upload a video for each character', 'warn');
     return;
   }
   $('btn-start').disabled = true;
@@ -857,6 +1006,7 @@ async function applyCount(count, layoutId) {
   while (scene.lanes.length < n) scene.lanes.push(normalizeLaneSettings(null, scene.lanes.length));
   scene.lanes.length = n;
   refBlobs = Array.from({ length: n }, (_, i) => refBlobs[i] ?? null);
+  trimLaneSources(n);
   lines.forEach((l) => {
     l.lane = Math.min(l.lane, n - 1);
   });
@@ -864,7 +1014,7 @@ async function applyCount(count, layoutId) {
   await rebuildStage();
   renderLines();
   scheduleAutosave();
-  if (wasTracking && videoReady()) await startTracking();
+  if (wasTracking && allVideosReady()) await startTracking();
 }
 
 function fillLayoutSelect() {
@@ -879,26 +1029,17 @@ function fillLayoutSelect() {
   select.value = scene.layoutId;
 }
 
-function resetCrops() {
-  scene.rects = layoutRects(scene.layoutId);
-  laneViews.forEach((v, i) => syncCard(v.cardEl, i));
-  syncPreviewLayout();
-  renderCropOverlay();
-  scene.rects.forEach((_, i) => restartLane(i));
-  scheduleAutosave();
-}
-
-/** Push the scene's global values into the side-panel controls. */
 function syncGlobalControls() {
   $('sel-count').value = String(scene.count);
   fillLayoutSelect();
   $('opt-loop').checked = scene.loopVideo;
   $('opt-play-video').checked = scene.playVideo;
-  $('opt-mirror').checked = scene.mirror;
   $('opt-manual').checked = scene.manualMode;
   $('opt-gap').value = String(scene.gapSec);
   $('api-base').value = scene.apiBase;
-  srcVideo.loop = scene.loopVideo;
+  eachReadyVideo((video) => {
+    video.loop = scene.loopVideo;
+  });
   updateVideoHint();
 }
 
@@ -1113,12 +1254,9 @@ function fetchableRefAudioUrl(url) {
   const raw = String(url || '').trim();
   if (!raw) return '';
   try {
-    const u = new URL(raw, location.href);
-    const sameSite = location.hostname === 'video.lovetoreads.com';
-    if (!sameSite && u.hostname === 'video.lovetoreads.com') {
-      return `/ref-audio-proxy${u.pathname}${u.search}`;
-    }
-    return u.href;
+    // Fetch the file itself. A local /ref-audio-proxy path is not a proxy here, so it
+    // returned the page HTML and the voice service rejected it as unreadable audio.
+    return new URL(raw, location.href).href;
   } catch {
     return raw;
   }
@@ -1303,9 +1441,11 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
   play.jump = null;
   updateButtons();
 
-  if (scene.playVideo && videoReady()) {
-    srcVideo.currentTime = 0;
-    srcVideo.play().catch(() => {});
+  if (scene.playVideo && anyVideoReady()) {
+    eachReadyVideo((video) => {
+      video.currentTime = 0;
+    });
+    playLaneVideos();
   }
 
   try {
@@ -1370,7 +1510,7 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
     setSpeakingCell(-1);
     setLanesDialogueSpeaker(-1);
     markCurrentRow(null);
-    if (scene.playVideo) srcVideo.pause();
+    if (scene.playVideo) pauseLaneVideos();
     $('play-status').textContent = play.cancel ? 'Stopped' : 'Finished';
     updateButtons();
   }
@@ -1397,12 +1537,12 @@ async function togglePause() {
   const view = laneViews[play.laneIndex];
   if (play.paused) {
     play.paused = false;
-    if (scene.playVideo) srcVideo.play().catch(() => {});
+    if (scene.playVideo) playLaneVideos();
     await view?.lane.resumeAudio();
   } else {
     play.paused = true;
     view?.lane.pauseAudio();
-    if (scene.playVideo) srcVideo.pause();
+    if (scene.playVideo) pauseLaneVideos();
   }
   updateButtons();
 }
@@ -1410,7 +1550,7 @@ async function togglePause() {
 function skip(delta) {
   if (!play.running) return;
   play.paused = false;
-  if (scene.playVideo) srcVideo.play().catch(() => {});
+  if (scene.playVideo) playLaneVideos();
   if (delta < 0) play.jump = Math.max(0, play.pos - 1);
   laneViews[play.laneIndex]?.lane.stopAudio();
   updateButtons();
@@ -1470,9 +1610,12 @@ async function presetLoad(i, card) {
   }
   const next = normalizeLaneSettings(preset.settings, i);
   const cur = scene.lanes[i];
+  const keepVideoName = laneSources[i]?.name || cur.videoName;
+  const keepMirror = !!cur.mirror;
   Object.keys(cur).forEach((k) => delete cur[k]);
   Object.assign(cur, next);
-  // A character preset is about the character, not the pose it was saved in: follow the face again (unless Manual mode).
+  cur.videoName = keepVideoName || cur.videoName;
+  cur.mirror = keepMirror;
   if (!scene.manualMode) cur.followFace = true;
   refBlobs[i] = preset.refBlob;
   syncCard(card, i);
@@ -1536,17 +1679,57 @@ function updateSceneButtons() {
   });
 }
 
+function clearLaneMedia() {
+  for (const slot of laneSources) {
+    if (!slot) continue;
+    if (slot.url) URL.revokeObjectURL(slot.url);
+    slot.url = '';
+    slot.name = '';
+    slot.video.removeAttribute('src');
+    try {
+      slot.video.load();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function playLaneVideos() {
+  eachReadyVideo((video) => {
+    video.muted = true;
+    video.loop = scene.loopVideo;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => {});
+  });
+}
+
+function pauseLaneVideos() {
+  eachReadyVideo((video) => video.pause());
+}
+
+function laneVideosPaused() {
+  let saw = false;
+  let paused = true;
+  eachReadyVideo((video) => {
+    saw = true;
+    if (!video.paused) paused = false;
+  });
+  return !saw || paused;
+}
+
 async function applyScene(next, blobs = []) {
   const wasTracking = tracking;
   if (tracking) await stopTracking();
+  clearLaneMedia();
   scene = normalizeScene(next);
   refBlobs = Array.from({ length: scene.count }, (_, i) => blobs[i] ?? null);
   lines = scene.lines.map(toRuntimeLine);
+  trimLaneSources(scene.count);
   syncGlobalControls();
   await rebuildStage();
   renderLines();
   scheduleAutosave();
-  if (wasTracking && videoReady()) await startTracking();
+  if (wasTracking && allVideosReady()) await startTracking();
 }
 
 async function sceneSaveAs() {
@@ -1569,7 +1752,7 @@ async function sceneLoad() {
   const rec = await getScene($('scene-select').value);
   if (!rec) return;
   await applyScene(rec.scene, rec.refBlobs);
-  setStatus('Loaded:', `scene "${rec.name}"${videoReady() ? '' : ' — upload the video to continue'}`, 'ok');
+  setStatus('Loaded:', `scene "${rec.name}"${allVideosReady() ? '' : ' — upload each character video to continue'}`, 'ok');
 }
 
 async function sceneRename() {
@@ -1612,15 +1795,15 @@ async function sceneImport(file) {
 /* ----------------------------------------------------------------- buttons */
 
 function updateButtons() {
-  const ready = videoReady();
+  const ready = allVideosReady();
   const generating = genAbort !== null;
   const readyLines = lines.filter((l) => l.status === 'ready').length;
 
   $('btn-start').disabled = !ready || tracking;
   $('btn-stop').disabled = !tracking;
-  laneViews.forEach((v) => {
+  laneViews.forEach((v, i) => {
     const running = v.lane.running;
-    v.cardEl.querySelector('[data-act="lane-start"]').disabled = !ready || running;
+    v.cardEl.querySelector('[data-act="lane-start"]').disabled = !laneVideoReady(i) || running;
     v.cardEl.querySelector('[data-act="lane-stop"]').disabled = !running;
     v.cardEl.querySelector('[data-act="model-load"]').disabled = !running;
   });
@@ -1644,71 +1827,48 @@ function updateButtons() {
 
 /* --------------------------------------------------------------- wiring */
 
-$('video-file').addEventListener('change', async (ev) => {
-  const file = ev.target.files?.[0];
-  if (!file) return;
-  if (tracking) await stopTracking();
-  if (videoUrl) URL.revokeObjectURL(videoUrl);
-  videoUrl = URL.createObjectURL(file);
-  scene.videoName = file.name;
-  srcVideo.src = videoUrl;
-  srcVideo.loop = scene.loopVideo;
-  setStatus('Loading video…', file.name, 'warn');
-  scheduleAutosave();
-});
-
-srcVideo.addEventListener('loadedmetadata', async () => {
-  updateVideoHint();
-  await rebuildStage();
-  setStatus('Step 2/3:', 'choose characters + layout, then start tracking', 'ok');
-});
-
-/** Keep each lane's crop in sync while the source video plays during tracking. */
-srcVideo.addEventListener('play', () => {
-  if (!tracking) return;
-  laneViews.forEach((v) => v.lane.drawCropFrame());
-});
-srcVideo.addEventListener('seeked', () => {
-  laneViews.forEach((v) => v.lane.drawCropFrame());
-});
-
-srcVideo.addEventListener('error', () => {
-  setStatus('Video error:', 'this file could not be played in the browser', 'err');
-});
-
 $('sel-count').addEventListener('change', (ev) => applyCount(Number(ev.target.value)));
+$('sel-video-character').addEventListener('change', (ev) => {
+  const next = Number(ev.target.value);
+  activeVideoLane = Number.isFinite(next) ? next : 0;
+  mountLaneVideoRows();
+});
 $('sel-layout').addEventListener('change', (ev) => applyCount(scene.count, ev.target.value));
-$('btn-reset-crops').addEventListener('click', resetCrops);
 $('btn-start').addEventListener('click', startTracking);
 $('btn-stop').addEventListener('click', stopTracking);
 
 $('opt-loop').addEventListener('change', (ev) => {
   scene.loopVideo = ev.target.checked;
-  srcVideo.loop = scene.loopVideo;
+  eachReadyVideo((video) => {
+    video.loop = scene.loopVideo;
+  });
+  laneSources.forEach((slot) => {
+    if (slot?.video) slot.video.loop = scene.loopVideo;
+  });
   scheduleAutosave();
 });
 $('opt-play-video').addEventListener('change', (ev) => {
   scene.playVideo = ev.target.checked;
   scheduleAutosave();
 });
-$('opt-mirror').addEventListener('change', (ev) => {
-  scene.mirror = ev.target.checked;
-  scheduleAutosave();
-  restartAllLanes();
-});
 $('opt-manual').addEventListener('change', (ev) => {
   scene.manualMode = ev.target.checked;
-  scene.lanes.forEach((_, i) => pendingPlacementReset.add(i));
+  if (!scene.manualMode) {
+    scene.lanes.forEach((lane) => {
+      lane.followFace = true;
+    });
+  }
+  laneViews.forEach((v, i) => syncCard(v.cardEl, i));
   scheduleAutosave();
   restartAllLanes();
 });
 
 /* Stage view controls: video play/pause, model-only canvas, full screen. */
 function updateStageControls() {
-  const ready = !!srcVideo.videoWidth;
+  const ready = anyVideoReady();
   const vBtn = $('btn-stage-video');
   vBtn.disabled = !ready;
-  vBtn.textContent = srcVideo.paused ? 'Play video' : 'Pause video';
+  vBtn.textContent = laneVideosPaused() ? 'Play video' : 'Pause video';
   const modelOnly = document.body.classList.contains('model-only');
   const mBtn = $('btn-stage-modelonly');
   mBtn.setAttribute('aria-pressed', String(modelOnly));
@@ -1717,14 +1877,10 @@ function updateStageControls() {
 }
 
 $('btn-stage-video').addEventListener('click', () => {
-  if (!videoReady()) return;
-  if (srcVideo.paused) {
-    srcVideo.muted = true;
-    const p = srcVideo.play();
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-  } else {
-    srcVideo.pause();
-  }
+  if (!anyVideoReady()) return;
+  if (laneVideosPaused()) playLaneVideos();
+  else pauseLaneVideos();
+  updateStageControls();
 });
 $('btn-stage-modelonly').addEventListener('click', () => {
   document.body.classList.toggle('model-only');
@@ -1742,7 +1898,6 @@ document.addEventListener('fullscreenchange', () => {
   updateStageControls();
   syncPreviewLayout();
 });
-['play', 'pause', 'loadedmetadata', 'emptied'].forEach((name) => srcVideo.addEventListener(name, updateStageControls));
 
 $('opt-gap').addEventListener('input', (ev) => {
   const v = Number(ev.target.value);
@@ -1821,7 +1976,7 @@ async function init() {
   renderLines();
   await refreshSceneSelect(getLastSceneId());
   updateButtons();
-  setStatus('Step 1:', 'Upload a video', 'warn');
+  setStatus('Step 1:', 'Choose how many characters, then pick one and upload its video', 'warn');
   const setupDrawer = $('setup-drawer');
   if (setupDrawer) setupDrawer.addEventListener('toggle', () => syncPreviewLayout());
   if (typeof ResizeObserver !== 'undefined' && stageWrap) {

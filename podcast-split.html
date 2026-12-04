@@ -307,6 +307,15 @@
         font-size: 11px;
         color: #9aa8b8;
       }
+      #lane-video-park {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        opacity: 0;
+        pointer-events: none;
+      }
+      #sel-video-character { width: 100%; margin-bottom: 6px; }
       .field-label { display: block; margin: 6px 0 2px; font-size: 11px; color: #9aa8b8; }
       .hint { margin: 4px 0 0; font-size: 11px; color: #9aa8b8; }
 
@@ -400,7 +409,7 @@
     <div id="app">
       <section id="preview-column" aria-label="Split video preview">
         <div id="stage-toolbar">
-          <div id="status" class="panel warn"><strong>Step 1:</strong> Upload a video</div>
+          <div id="status" class="panel warn"><strong>Step 1:</strong> Choose the characters</div>
           <pre id="hud" class="hud">Idle</pre>
         </div>
         <div id="stage-wrap">
@@ -410,30 +419,17 @@
             <button type="button" id="btn-stage-full" class="secondary" title="Full-screen stage (Esc to exit). Drag a model to move it, wheel = scale, Alt+wheel = depth, right-drag = rotate">Full screen</button>
           </div>
           <div id="stage"></div>
-          <div id="stage-empty">Upload a recorded video to begin (right panel → <strong>1. Video</strong>).</div>
+          <div id="stage-empty">Choose how many characters, then upload a video for the selected character (right panel).</div>
         </div>
         <details id="setup-drawer" open>
-          <summary>Character setup — models, crops, placement, voice</summary>
+          <summary>Character setup — models, placement, voice</summary>
           <div id="lanes"></div>
         </details>
       </section>
 
       <aside id="side">
-        <div class="panel" id="video-panel">
-          <h3>1. Video</h3>
-          <input type="file" id="video-file" accept="video/*" />
-          <div class="src-wrap">
-            <video id="src-video" controls muted playsinline preload="auto"></video>
-            <div id="crop-overlay"></div>
-          </div>
-          <p class="hint" id="video-hint">No video loaded.</p>
-          <label class="toggle"><input type="checkbox" id="opt-loop" checked /> Loop video</label>
-          <label class="toggle"><input type="checkbox" id="opt-play-video" checked /> Play video during dialogue</label>
-          <label class="toggle"><input type="checkbox" id="opt-mirror" /> Mirror (selfie view)</label>
-        </div>
-
         <div class="panel" id="layout-panel">
-          <h3>2. Characters and layout</h3>
+          <h3>1. Characters and layout</h3>
           <div class="num-row">
             <label for="sel-count">Characters</label>
             <select id="sel-count">
@@ -445,14 +441,25 @@
           </div>
           <label class="field-label" for="sel-layout">Layout</label>
           <select id="sel-layout"></select>
-          <button type="button" id="btn-reset-crops" class="secondary" style="margin-top:6px;width:100%">Reset crops to layout</button>
           <label class="toggle"><input type="checkbox" id="opt-manual" /> Manual mode — no face tracking, place models by hand</label>
-          <p class="hint">Use this when tracking is unreliable. The models always show; drag them on the panel (or use <strong>Model only</strong> / <strong>Full screen</strong> above the stage) and control the video with <strong>Play video</strong>.</p>
-          <p class="hint">Each panel runs its own MindAR tracker on that crop (like face-follow). Tighten each character’s crop so the face fills the panel; use <strong>Center face in this panel</strong> when needed.</p>
+          <p class="hint">Use this when tracking is unreliable. The models always show; drag them on the panel (or use <strong>Model only</strong> / <strong>Full screen</strong> above the stage) and control the videos with <strong>Play video</strong>.</p>
+          <p class="hint">Each panel tracks the face in its own video (like face-follow). Layout only places the panels. Export merges them into one video.</p>
           <div class="btn-row">
             <button type="button" id="btn-start" class="primary" disabled>3. Start tracking</button>
             <button type="button" id="btn-stop" class="secondary" disabled>Stop</button>
           </div>
+        </div>
+
+        <div class="panel" id="video-panel">
+          <h3>2. Video for this character</h3>
+          <label class="field-label" for="sel-video-character">Character</label>
+          <select id="sel-video-character"></select>
+          <p class="hint">Pick a character first. The upload, preview, and mirror below are only for that character. Switch the character to upload the next video.</p>
+          <div id="lane-video-bin"></div>
+          <div id="lane-video-park" aria-hidden="true"></div>
+          <p class="hint" id="video-hint">No videos loaded.</p>
+          <label class="toggle"><input type="checkbox" id="opt-loop" checked /> Loop videos</label>
+          <label class="toggle"><input type="checkbox" id="opt-play-video" checked /> Play videos during dialogue</label>
         </div>
 
         <div class="panel" id="scene-panel">
@@ -475,7 +482,7 @@
             <button type="button" id="scene-import" class="secondary">Import JSON</button>
           </div>
           <input type="file" id="scene-import-file" accept="application/json,.json" hidden />
-          <p class="hint">Saves layout, crops, every character's settings and the script (not the video or generated audio). Your last session is restored automatically.</p>
+          <p class="hint">Saves layout, each character's mirror and settings, and the script (not the video files or generated audio). Your last session is restored automatically — upload each video again.</p>
         </div>
 
         <div class="panel" id="api-panel">
@@ -524,7 +531,7 @@
             <button type="button" id="btn-export-mp4" class="primary" disabled>Export MP4</button>
             <button type="button" id="btn-export-webm" class="secondary" disabled>Export WebM (HQ)</button>
           </div>
-          <p class="hint" id="export-status">Exports split panels + models with script audio (TTS). WebM keeps VP9/Opus and higher bitrate; MP4 transcodes when needed.</p>
+          <p class="hint" id="export-status">Merges every character panel and model into one video with the script audio (TTS). WebM keeps VP9/Opus and higher bitrate; MP4 transcodes when needed.</p>
         </div>
       </aside>
     </div>

@@ -56,24 +56,24 @@ export const DEFAULT_VOICE = Object.freeze({
  * The view is mirrored as a whole; these stay off unless a saved scene turns them on.
  */
 export const DEFAULT_TRACKING = Object.freeze({
-  /** Face moves left in the video -> model moves left (turn on if reversed). */
+  /** Slide left/right the other way, and turn the other way. */
   invertX: false,
+  /** Slide up/down the other way, and nod the other way. */
   invertY: false,
-  /** Head turn left/right (yaw). */
+  /** Extra flip of the head turn, on top of {@link invertX}. */
   invertYaw: false,
-  /** Head nod up/down (pitch). */
+  /** Extra flip of the nod, on top of {@link invertY}. */
   invertPitch: false,
   /** Head tilt (roll). */
   invertRoll: false,
-  /** Multiplies sideways / vertical movement (1 = same as face-follow). */
+  /** 1 = the same sideways and vertical travel as the tracker. 0 = stay centred. */
   moveGain: 1,
-  /** Multiplies head rotation (1 = same as face-follow). Only used when {@link followRotation} is on. */
+  /** 1 = the same in/out travel as the tracker. 0 = keep the first distance. */
+  depthGain: 1,
+  /** 1 = the same head turn as the tracker. 0 = no turn, nod, or tilt. */
   rotGain: 1,
-  /**
-   * Off: the model stays upright (Manual-mode orientation) and only slides to the face.
-   * The tracker's own rotation can flip the model out of sight, so this stays off until turned on.
-   */
-  followRotation: false,
+  /** Off: the head stays in its straight-on pose and only slides to the face. */
+  followRotation: true,
   /** 0 = raw tracking; higher = smoother but laggier. */
   smoothing: 0,
 });
@@ -146,6 +146,9 @@ export function normalizeFace(raw) {
 
 export function normalizeTracking(raw) {
   const d = DEFAULT_TRACKING;
+  // Older saves stored followRotation: false because that flag was unused.
+  // poseVersion 2 is the first save where the checkbox is real.
+  const tuned = raw?.poseVersion === 2;
   return {
     invertX: bool(raw?.invertX, d.invertX),
     invertY: bool(raw?.invertY, d.invertY),
@@ -153,9 +156,11 @@ export function normalizeTracking(raw) {
     invertPitch: bool(raw?.invertPitch, d.invertPitch),
     invertRoll: bool(raw?.invertRoll, d.invertRoll),
     moveGain: num(raw?.moveGain, d.moveGain, 0, 4),
+    depthGain: num(raw?.depthGain, d.depthGain, 0, 4),
     rotGain: num(raw?.rotGain, d.rotGain, 0, 3),
-    followRotation: bool(raw?.followRotation, d.followRotation),
+    followRotation: tuned ? bool(raw?.followRotation, true) : true,
     smoothing: num(raw?.smoothing, d.smoothing, 0, 0.95),
+    poseVersion: 2,
   };
 }
 
@@ -191,11 +196,20 @@ export function normalizeVoice(raw) {
 export function normalizeLaneSettings(raw, index = 0) {
   return {
     label: str(raw?.label, defaultLaneLabel(index), 60) || defaultLaneLabel(index),
+    /** This character's own recording. The file itself is not stored — only the name, so it can be uploaded again. */
+    videoName: str(raw?.videoName, '', 200),
+    /** Mirror this character's video only (selfie view). */
+    mirror: bool(raw?.mirror, false),
     /** Model is parented to the tracked face (moves and rotates with the head), like face-follow. */
     followFace: bool(raw?.followFace, true),
     modelId: typeof raw?.modelId === 'string' && raw.modelId ? raw.modelId : FACE_MODEL_FALLBACK_ID,
     modelName: typeof raw?.modelName === 'string' ? raw.modelName : '',
-    placement: normalizePlacement(raw?.placement),
+    /**
+     * Face-tracking pose. Older saves only had one placement, edited in Manual mode,
+     * and those numbers hide the model once tracking is on — keep them as placementManual.
+     */
+    placement: normalizePlacement(raw?.placementManual ? raw.placement : DEFAULT_PLACEMENT),
+    placementManual: normalizePlacement(raw?.placementManual ?? raw?.placement),
     bodyParts: normalizeBodyParts(raw?.bodyParts),
     face: normalizeFace(raw?.face),
     tracking: normalizeTracking(raw?.tracking),
@@ -232,9 +246,14 @@ export function normalizeScene(raw) {
       ? clampRect({ x: r.x ?? fallback.x, y: r.y ?? fallback.y, w: r.w ?? fallback.w, h: r.h ?? fallback.h })
       : fallback;
   });
-  const lanes = Array.from({ length: count }, (_, i) =>
-    normalizeLaneSettings(raw?.lanes?.[i], i)
-  );
+  const sceneMirror = bool(raw?.mirror, false);
+  const sharedVideoName = str(raw?.videoName, '', 200);
+  const lanes = Array.from({ length: count }, (_, i) => {
+    const laneRaw = raw?.lanes?.[i] && typeof raw.lanes[i] === 'object' ? { ...raw.lanes[i] } : {};
+    if (typeof laneRaw.mirror !== 'boolean') laneRaw.mirror = sceneMirror;
+    if (!laneRaw.videoName && sharedVideoName) laneRaw.videoName = sharedVideoName;
+    return normalizeLaneSettings(laneRaw, i);
+  });
   const lines = (Array.isArray(raw?.lines) ? raw.lines : []).map((l) => normalizeLine(l, count));
   return {
     version: SCENE_VERSION,
