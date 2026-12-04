@@ -4,6 +4,7 @@
  */
 import { DEFAULT_PLACEMENT, DEFAULT_BODY_PARTS, PLACEMENT_VERSION } from './faceFollowMindarShared.js';
 import { getAppExpressionSensitivities, getFaceTrackingLerp } from './faceFollowAppSettings.js';
+import { normalizeEdit } from './podcastSplitEditCatalog.js';
 import {
   MAX_LANES,
   clampCount,
@@ -270,6 +271,7 @@ export function normalizeScene(raw) {
     rects,
     lanes,
     lines,
+    edit: normalizeEdit(raw?.edit, count),
   };
 }
 

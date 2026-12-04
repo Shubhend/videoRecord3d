@@ -105,7 +105,26 @@
       body.model-only .lane-view {
         background: repeating-conic-gradient(#1c2430 0% 25%, #141a23 0% 50%) 50% / 28px 28px;
       }
-      #stage-empty {
+      #stage.edit-solo { grid-template-columns: 1fr !important; grid-template-rows: 1fr !important; }
+      #stage.edit-solo .lane-cell { display: none; }
+      #stage.edit-solo .lane-cell.edit-focus { display: block; }
+      #edit-preview {
+        position: absolute;
+        z-index: 16;
+        pointer-events: none;
+        display: none;
+      }
+      #edit-grid { display: grid; gap: 8px; margin-top: 8px; }
+      #edit-grid .edit-row {
+        display: grid;
+        gap: 4px;
+        padding: 6px;
+        border: 1px solid #2a3544;
+        border-radius: 6px;
+      }
+      #edit-grid label { font-size: 11px; color: #9aa8b8; }
+      #edit-grid select, #edit-grid input[type="text"] { width: 100%; }
+      #edit-grid img { max-width: 100%; max-height: 72px; object-fit: cover; display: block; }
         padding: 28px 16px;
         text-align: center;
         color: #9aa8b8;
@@ -419,6 +438,7 @@
             <button type="button" id="btn-stage-full" class="secondary" title="Full-screen stage (Esc to exit). Drag a model to move it, wheel = scale, Alt+wheel = depth, right-drag = rotate">Full screen</button>
           </div>
           <div id="stage"></div>
+          <canvas id="edit-preview"></canvas>
           <div id="stage-empty">Choose how many characters, then upload a video for the selected character (right panel).</div>
         </div>
         <details id="setup-drawer" open>
@@ -509,6 +529,18 @@
           </div>
           <p class="hint" id="gen-summary">No lines yet.</p>
           <div id="lines"></div>
+        </div>
+
+        <div class="panel" id="edit-panel">
+          <h3>Video editing</h3>
+          <div class="btn-row">
+            <button type="button" id="btn-edit-mode" class="primary" disabled>Video editing mode</button>
+            <button type="button" id="btn-edit-plan" class="secondary" disabled>Edit video</button>
+          </div>
+          <label class="field-label" for="edit-device">Device</label>
+          <select id="edit-device"></select>
+          <p class="hint">Needs GROQ_API_KEY and PEXELS_API_KEY in .env. Restart the dev server after adding them. Export uses this device size while editing mode is on.</p>
+          <div id="edit-grid" hidden></div>
         </div>
 
         <div class="panel" id="play-panel">

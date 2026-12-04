@@ -17,6 +17,14 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadEnv } from 'vite';
+import {
+  CAPTION_POSITIONS,
+  EFFECTS,
+  OVERLAY_KINDS,
+  overlaysForDevice,
+  sanitizeCue,
+} from '../js/podcastSplitEditCatalog.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -193,6 +201,15 @@ async function writeModelsIndex(data) {
 
 async function handleApi(req, res, url) {
   const pathname = url.pathname;
+
+  if (pathname === '/api/assets/edit/plan' && req.method === 'POST') {
+    await editPlan(req, res);
+    return true;
+  }
+  if (pathname === '/api/assets/edit/assets' && req.method === 'GET') {
+    await editAssets(url, res);
+    return true;
+  }
 
   // ---- JSON data ----
   const dataMatch = pathname.match(/^\/api\/assets\/data\/([a-z0-9_-]+)\.json$/i);
@@ -461,6 +478,112 @@ async function handleApi(req, res, url) {
   }
 
   return false;
+}
+
+function editKeys() {
+  const env = loadEnv(process.env.NODE_ENV === 'production' ? 'production' : 'development', ROOT, '');
+  return {
+    groq: process.env.GROQ_API_KEY || env.GROQ_API_KEY || '',
+    pexels: process.env.PEXELS_API_KEY || env.PEXELS_API_KEY || '',
+  };
+}
+
+async function editPlan(req, res) {
+  const { groq } = editKeys();
+  if (!groq) {
+    sendJson(res, 400, { error: 'GROQ_API_KEY is not set' });
+    return;
+  }
+  const buf = await readBody(req);
+  let body = {};
+  try {
+    body = JSON.parse(buf.toString('utf8') || '{}');
+  } catch {
+    sendJson(res, 400, { error: 'Invalid JSON' });
+    return;
+  }
+  const device = String(body.device || 'desktop');
+  const laneCount = Math.max(1, Math.min(4, Number(body.laneCount) || 1));
+  const positions = overlaysForDevice(device);
+  const lines = Array.isArray(body.lines) ? body.lines : [];
+  const prompt = [
+    'Return JSON {"cues":[...]} with one cue per line, same order.',
+    `device: ${device}. laneCount: ${laneCount}. camera is -1 for the split, or a character index.`,
+    `effect and overlay.effect must be one of: ${EFFECTS.join(', ')}.`,
+    `captionPos must be one of: ${CAPTION_POSITIONS.join(', ')}.`,
+    `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}.`,
+    `overlay.position must be one of: ${positions.join(', ')}.`,
+    'overlay.query is a short stock-photo search when kind is image, else "".',
+    'caption is the lyric line. Do not add keys that are not listed.',
+    JSON.stringify(lines.map((line) => ({
+      lineId: line.lineId,
+      character: line.character,
+      text: line.text,
+    }))),
+  ].join('\n');
+  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${groq}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      temperature: 0.4,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: 'You plan podcast video edits. Reply with JSON only.' },
+        { role: 'user', content: prompt },
+      ],
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    sendJson(res, 502, { error: data?.error?.message || `Groq failed (${resp.status})` });
+    return;
+  }
+  let parsed = {};
+  try {
+    parsed = JSON.parse(data?.choices?.[0]?.message?.content || '{}');
+  } catch {
+    sendJson(res, 502, { error: 'Groq did not return JSON' });
+    return;
+  }
+  const rawCues = Array.isArray(parsed.cues) ? parsed.cues : [];
+  const cues = lines.map((line, i) => sanitizeCue(
+    { ...(rawCues[i] || {}), lineId: line.lineId, caption: rawCues[i]?.caption || line.text },
+    device,
+    laneCount
+  ));
+  sendJson(res, 200, { cues });
+}
+
+async function editAssets(url, res) {
+  const { pexels } = editKeys();
+  if (!pexels) {
+    sendJson(res, 400, { error: 'PEXELS_API_KEY is not set' });
+    return;
+  }
+  const query = String(url.searchParams.get('query') || '').trim();
+  if (!query) {
+    sendJson(res, 400, { error: 'Missing query' });
+    return;
+  }
+  const resp = await fetch(
+    `https://api.pexels.com/v1/search?per_page=1&query=${encodeURIComponent(query)}`,
+    { headers: { Authorization: pexels } }
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    sendJson(res, 502, { error: data?.error || `Pexels failed (${resp.status})` });
+    return;
+  }
+  const photo = data?.photos?.[0];
+  if (!photo) {
+    sendJson(res, 404, { error: 'No photo for that search' });
+    return;
+  }
+  sendJson(res, 200, {
+    imageUrl: photo.src?.large || photo.src?.medium || '',
+    credit: photo.photographer ? `Photo: ${photo.photographer} / Pexels` : 'Pexels',
+  });
 }
 
 function attach(server) {

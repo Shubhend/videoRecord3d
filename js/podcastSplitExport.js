@@ -6,6 +6,7 @@ import {
   ensureMp4Blob,
   downloadFaceVideo,
 } from './faceFollowMp4Export.js';
+import { deviceSize, paintEditOverlays } from './podcastSplitEditCatalog.js';
 
 const DEFAULT_EXPORT_WIDTH = 1280;
 const BITRATE_MP4 = { video: 6_000_000, audio: 192_000 };
@@ -100,19 +101,18 @@ export class PodcastStageRecorder {
    */
   paintFrame({ stageEl, laneViews, cols }) {
     if (!stageEl || !laneViews?.length) return { width: 0, height: 0 };
+    const shot = typeof this._editShot === 'function' ? this._editShot() : this._editShot;
+    const cue = shot?.cue || null;
+    const elapsed = shot?.t0 ? (performance.now() - shot.t0) / 1000 : 0;
     const count = laneViews.length;
-    const colCount = Math.max(1, cols || 1);
-    const rows = Math.ceil(count / colCount);
-
-    const ars = laneViews.map((v) => {
-      const cell = v.cellEl;
-      const w = cell?.clientWidth || 1;
-      const h = cell?.clientHeight || 1;
-      return w / h;
-    });
-    const ar0 = ars[0] || 16 / 9;
-    const exportW = DEFAULT_EXPORT_WIDTH;
-    const exportH = Math.max(2, Math.round((exportW / colCount / ar0) * rows));
+    const camera = cue && cue.camera >= 0 && cue.camera < count ? cue.camera : -1;
+    const indices = camera >= 0 ? [camera] : laneViews.map((_, i) => i);
+    const colCount = camera >= 0 ? 1 : Math.max(1, cols || 1);
+    const rows = Math.ceil(indices.length / colCount);
+    const size = shot?.device ? deviceSize(shot.device) : null;
+    const ar0 = (laneViews[indices[0]]?.cellEl?.clientWidth || 16) / (laneViews[indices[0]]?.cellEl?.clientHeight || 9);
+    const exportW = size?.w || DEFAULT_EXPORT_WIDTH;
+    const exportH = size?.h || Math.max(2, Math.round((exportW / colCount / (ar0 || 16 / 9)) * rows));
     if (this.canvas.width !== exportW || this.canvas.height !== exportH) {
       this.canvas.width = exportW;
       this.canvas.height = exportH;
@@ -123,13 +123,21 @@ export class PodcastStageRecorder {
     const ctx = this.ctx;
     ctx.fillStyle = '#05080c';
     ctx.fillRect(0, 0, exportW, exportH);
+    if (cue) paintEditOverlays(ctx, exportW, exportH, cue, shot?.image, elapsed, 'behind');
 
-    for (let i = 0; i < count; i++) {
-      const col = i % colCount;
-      const row = Math.floor(i / colCount);
+    const zoom = cue?.effect === 'zoom' ? 1 + Math.min(0.08, elapsed * 0.02) : 1;
+    ctx.save();
+    if (zoom !== 1) {
+      ctx.translate(exportW / 2, exportH / 2);
+      ctx.scale(zoom, zoom);
+      ctx.translate(-exportW / 2, -exportH / 2);
+    }
+    indices.forEach((laneIndex, n) => {
+      const col = n % colCount;
+      const row = Math.floor(n / colCount);
       const x = col * cellW;
       const y = row * cellH;
-      const lane = laneViews[i].lane;
+      const lane = laneViews[laneIndex].lane;
       const bg = lane.bgPreview;
       const gl = lane.renderer?.domElement;
       ctx.fillStyle = '#000';
@@ -146,12 +154,12 @@ export class PodcastStageRecorder {
         ctx.restore();
       }
       if (gl?.width > 0) {
-        if (lane.renderer && lane.scene && lane.camera) {
-          lane.renderer.render(lane.scene, lane.camera);
-        }
+        if (lane.renderer && lane.scene && lane.camera) lane.renderer.render(lane.scene, lane.camera);
         ctx.drawImage(gl, 0, 0, gl.width, gl.height, x, y, cellW, cellH);
       }
-    }
+    });
+    ctx.restore();
+    if (cue) paintEditOverlays(ctx, exportW, exportH, cue, shot?.image, elapsed, 'front');
     return { width: exportW, height: exportH };
   }
 
