@@ -1,29 +1,12 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'path';
-import react from '@vitejs/plugin-react';
-import { rawVideosPlugin } from './vite.rawVideos.js';
+import { assetsDiskPlugin } from './scripts/assetsDiskPlugin.js';
 
 export default defineConfig({
   base: './',
-  plugins: [react(), rawVideosPlugin(__dirname)],
+  plugins: [assetsDiskPlugin()],
   server: {
-    port: 3003,
-    strictPort: true,
-    allowedHosts: ['video.lovetoreads.com'],
-    // Optional same-origin route to the VoxCPM Space (podcast-split page: set API base URL to /tts-proxy).
-    // `preview` reuses this unless preview.proxy is set.
-    proxy: {
-      '/tts-proxy': {
-        target: 'https://openbmb-voxcpm-demo.hf.space',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/tts-proxy/, ''),
-      },
-      '/ref-audio-proxy': {
-        target: 'https://video.lovetoreads.com',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/ref-audio-proxy/, ''),
-      },
-    },
+    allowedHosts: ['video.lovetoreads.com']
   },
   resolve: {
     alias: {

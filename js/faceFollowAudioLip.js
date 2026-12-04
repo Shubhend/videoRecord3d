@@ -3,6 +3,7 @@
  */
 import { AudioLipsync } from './audioLipsync.js';
 import { buildPhonemeTimeline, sampleTimeline } from './faceFollowPhonemeViseme.js';
+import { getLipSyncLerp, getLipSyncConfig } from './faceFollowAppSettings.js';
 
 const ZERO = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0, mouthOpen: 0 };
 
@@ -14,6 +15,7 @@ export class AudioLipSync {
     this._intensity = 1;
     this._phonemeTimeline = null;
     this._timelineIdx = 0;
+    this._smoothMouth = { ...ZERO };
   }
 
   static isSupported() {
@@ -25,13 +27,18 @@ export class AudioLipSync {
     if (Math.abs(next - this._intensity) < 0.001) return;
     this._intensity = next;
     this._engine?.setIntensity(this._intensity);
-    if (this._engine?.audioBuffer) {
-      this._phonemeTimeline = buildPhonemeTimeline(
-        this._engine.audioBuffer,
-        this._intensity
-      );
-      this._seekTimelineIndex(this._engine.getCurrentTime());
-    }
+    this.rebuildPhonemeTimeline();
+  }
+
+  /** Re-bake phoneme timeline from current buffer + lip-sync settings. */
+  rebuildPhonemeTimeline() {
+    if (!this._engine?.audioBuffer) return false;
+    this._phonemeTimeline = buildPhonemeTimeline(
+      this._engine.audioBuffer,
+      this._intensity
+    );
+    this._seekTimelineIndex(this._engine.getCurrentTime());
+    return true;
   }
 
   async loadFile(file) {
@@ -84,6 +91,7 @@ export class AudioLipSync {
     if (fromStart) {
       this._engine.stop();
       this._timelineIdx = 0;
+      this._smoothMouth = { ...ZERO };
     } else {
       this._seekTimelineIndex(this._engine.getCurrentTime());
     }
@@ -110,6 +118,7 @@ export class AudioLipSync {
     this._engine?.stop();
     this.active = false;
     this._timelineIdx = 0;
+    this._smoothMouth = { ...ZERO };
   }
 
   getCaptureStream() {
@@ -122,6 +131,10 @@ export class AudioLipSync {
 
   onEnded(cb) {
     this._engine?.onEnded(cb);
+  }
+
+  setOnEnded(cb) {
+    this._engine?.setOnEnded(cb);
   }
 
   _samplePhonemeFast(timeSec) {
@@ -152,20 +165,36 @@ export class AudioLipSync {
   }
 
   getMouthWeights() {
-    if (!this.enabled || !this._engine) return ZERO;
+    if (!this.enabled || !this._engine) {
+      this._smoothMouth = { ...ZERO };
+      return ZERO;
+    }
 
-    const mouth = this._samplePhonemeFast(this.getPlaybackTime());
-    if (mouth) return mouth;
+    let mouth = this._samplePhonemeFast(this.getPlaybackTime());
+    if (!mouth) {
+      const w = this._engine.computeWeights();
+      mouth = {
+        aa: w.A,
+        ih: w.I,
+        ou: w.U,
+        ee: w.E,
+        oh: w.O,
+        mouthOpen: w.mouthOpen,
+      };
+    }
 
-    const w = this._engine.computeWeights();
-    return {
-      aa: w.A,
-      ih: w.I,
-      ou: w.U,
-      ee: w.E,
-      oh: w.O,
-      mouthOpen: w.mouthOpen,
-    };
+    // EMA — close faster than open so lips don't stay gaping between syllables.
+    const cfg = getLipSyncConfig();
+    const baseLerp = Math.max(0.08, Math.min(0.5, getLipSyncLerp() * 1.15));
+    const s = this._smoothMouth;
+    for (const k of Object.keys(ZERO)) {
+      const target = mouth[k] || 0;
+      const lerp =
+        target < s[k] ? Math.min(0.65, baseLerp * cfg.closeBoost) : baseLerp;
+      s[k] = s[k] + (target - s[k]) * lerp;
+      if (s[k] < 0.012) s[k] = 0;
+    }
+    return { ...s };
   }
 
   dispose() {
@@ -173,6 +202,7 @@ export class AudioLipSync {
     this._engine = null;
     this._phonemeTimeline = null;
     this._timelineIdx = 0;
+    this._smoothMouth = { ...ZERO };
     this.active = false;
   }
 }

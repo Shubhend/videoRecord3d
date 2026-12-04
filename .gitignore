@@ -1,3 +1,12 @@
+node_modules/
+dist/
 
-node_modules/*
-recordings/
+# Uploaded binary models / backgrounds (keep folder structure + .gitkeep + JSON data)
+public/assets/models/*
+!public/assets/models/.gitkeep
+public/assets/backgrounds/*
+!public/assets/backgrounds/.gitkeep
+public/assets/recordings/*
+!public/assets/recordings/.gitkeep
+public/assets/outputs/*
+!public/assets/outputs/.gitkeep

@@ -6,10 +6,18 @@ import { MindARThree } from 'mindar-face-three';
 import {
   getAppExpressionSensitivities,
   buildExprSettingsFromApp,
+  getFaceTrackingLerp,
+  getFaceMotionLerp,
+  getLipSyncLerp,
+  getLipSyncConfig,
+  loadAppSettings,
+  patchAppSettings,
+  hydrateAppSettings,
+  invalidateAppSettingsCache,
 } from './faceFollowAppSettings.js';
 import { FaceAvatar } from './faceFollowAvatar.js';
 import { FaceBackground } from './faceFollowBackground.js';
-import { FaceRecorder } from './faceFollowRecorder.js';
+import { FaceRecorder, resolveRecordSize } from './faceFollowRecorder.js';
 import { AudioLipSync } from './faceFollowAudioLip.js';
 import {
   populateModelSelect,
@@ -17,26 +25,72 @@ import {
   getSelectedModelId,
   setSelectedModelId,
 } from './faceFollowModelStore.js';
-import { attachModelLikeBlender } from './faceFollowAlign.js';
-import { DEFAULT_PLACEMENT, DEFAULT_BODY_PARTS, PLACEMENT_VERSION } from './faceFollowMindarShared.js';
 import {
   listPresets,
   savePreset,
   deletePreset,
-  getPreset,
-  populatePresetSelect,
-  setLastPresetId,
+  renamePreset,
   getLastPresetId,
-  normalizePreset,
+  setLastPresetId,
 } from './faceFollowPlacementPresets.js';
 import {
   listRawVideos,
   saveRawVideo,
+  saveOutputVideo,
   deleteRawVideo,
   rawVideoUrl,
   sanitizeRawName,
 } from './faceFollowRawStore.js';
+import {
+  buildMorphBindings,
+  isMouthArkit,
+  mouthWeightsToArkitMap,
+} from './faceFollowMorphMap.js';
+import { attachModelLikeBlender } from './faceFollowAlign.js';
 
+const MOUTH_EXPR_KEYS = ['aa', 'ih', 'ou', 'ee', 'oh'];
+
+/** Cached @pixiv/three-vrm module (avoid re-fetching CDN on every model load). */
+let _vrmModulePromise = null;
+function loadVrmModule() {
+  if (!_vrmModulePromise) {
+    _vrmModulePromise = import('@pixiv/three-vrm');
+  }
+  return _vrmModulePromise;
+}
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${label} timed out (${Math.round(ms / 1000)}s)`)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      }
+    );
+  });
+}
+
+/** VRM presets driven by face tracking while audio owns mouth visemes. */
+const FACE_VRM_EXPR_KEYS = [
+  'blinkLeft',
+  'blinkRight',
+  'blink',
+  'happy',
+  'sad',
+  'angry',
+  'surprised',
+  'relaxed',
+  'lookUp',
+  'lookDown',
+  'lookLeft',
+  'lookRight',
+  'neutral',
+];
 
 const PLACEMENT_KEY = 'faceFollowPlacement_v4';
 const BODY_PARTS_KEY = 'faceFollowBodyParts';
@@ -69,6 +123,7 @@ const presetSelect = $('preset-select');
 const btnPresetSave = $('btn-preset-save');
 const btnPresetDelete = $('btn-preset-delete');
 const showMeshInput = $('show-mesh');
+const showFaceMeshInput = $('show-face-mesh');
 const showPipInput = $('show-pip');
 const videoFeed = $('video-feed');
 const tuningPanel = $('tuning-panel');
@@ -93,6 +148,589 @@ const placementInputs = {
   scaleMul: $('in-scale'),
 };
 
+/** Defaults kept for reference; live values from Settings getters. */
+const BLENDSHAPE_INPUT_LERP = 0.28;
+
+/** VRoid vowel morphs only — exclude Open/Close (mth_o matches inside mth_open). */
+const VROID_MOUTH_RULES = [
+  { preset: 'aa', re: /fcl_mth_a$/i },
+  { preset: 'ih', re: /fcl_mth_i$/i },
+  { preset: 'ou', re: /fcl_mth_u$/i },
+  { preset: 'ee', re: /fcl_mth_e$/i },
+  { preset: 'oh', re: /fcl_mth_o$/i },
+];
+
+function clamp01(v) {
+  return Math.min(1, Math.max(0, Number(v) || 0));
+}
+
+/** Keep GLB/VRM/MToon colors as authored (same idea as blender.html). */
+function preserveModelMaterials(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (!obj.isMesh || !obj.material) return;
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const mat of mats) {
+      if (!mat) continue;
+      mat.toneMapped = false;
+      if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+      if (mat.emissiveMap) mat.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+    }
+  });
+}
+
+/** Raw ARKit score (no clamp — gain applied later). */
+function arkitScore(arkit, k) {
+  return Math.max(0, Number(arkit.get(k)) || 0);
+}
+
+/** MediaPipe ARKit → VRM 1.0 / 2.x expression preset names */
+function arkitToVrmExpressionWeights(arkit) {
+  const g = (k) => arkitScore(arkit, k);
+  const smile = (g('mouthSmileLeft') + g('mouthSmileRight')) * 0.5;
+  const frown = (g('mouthFrownLeft') + g('mouthFrownRight')) * 0.5;
+  const jawOpen = g('jawOpen');
+  const mouthClose = g('mouthClose');
+
+  return {
+    blinkLeft: g('eyeBlinkLeft'),
+    blinkRight: g('eyeBlinkRight'),
+    blink: Math.max(g('eyeBlinkLeft'), g('eyeBlinkRight')),
+    aa: jawOpen * 1.35 - mouthClose * 0.15,
+    ih: (g('mouthUpperUpLeft') + g('mouthUpperUpRight')) * 0.65,
+    ou: g('mouthPucker') * 1.25 + g('mouthFunnel') * 0.7,
+    ee:
+      (g('mouthStretchLeft') + g('mouthStretchRight')) * 0.65 +
+      (g('mouthLeft') + g('mouthRight')) * 0.3,
+    oh: g('mouthFunnel') * 0.85 + mouthClose * 0.9,
+    happy: smile * 1.25 - frown * 0.12,
+    sad: frown * 1.2,
+    angry:
+      (g('browDownLeft') + g('browDownRight')) * 0.6 +
+      (g('eyeSquintLeft') + g('eyeSquintRight')) * 0.25,
+    surprised: g('browInnerUp') * 1.2 + (g('eyeWideLeft') + g('eyeWideRight')) * 0.3,
+    relaxed: 0.1 * (1 - jawOpen),
+    lookUp: (g('eyeLookUpLeft') + g('eyeLookUpRight')) * 0.55,
+    lookDown: (g('eyeLookDownLeft') + g('eyeLookDownRight')) * 0.55,
+    lookLeft: (g('eyeLookOutLeft') + g('eyeLookInRight')) * 0.55,
+    lookRight: (g('eyeLookInLeft') + g('eyeLookOutRight')) * 0.55,
+    neutral: Math.max(0, 1 - jawOpen - smile * 0.45),
+  };
+}
+
+class FaceAvatar {
+  constructor() {
+    this.gltf = null;
+    this.vrm = null;
+    this.morphTargetMeshes = [];
+    this.morphBindings = [];
+    this.mappedArkitNames = new Set();
+    this.vrmExprNames = new Set();
+    this.smoothed = new Map();
+    this.morphSmoothed = new Map();
+    this.blendshapeSmoothed = new Map();
+    this._lookYaw = 0;
+    this._lookPitch = 0;
+    this.exprIntensity = 1;
+    this.mouthIntensity = 1;
+    this.expressionsEnabled = true;
+    this.exprSettings = buildExprSettingsFromApp(getAppExpressionSensitivities());
+    this.useAudioMouth = false;
+    this.audioLip = null;
+    this.vrmPresetToVrm = new Map();
+    this.displayRoot = null;
+    /** Cached VRoid mouth morph indices — built once in init(). */
+    this._mouthMorphEntries = [];
+    /** Jaw / open morphs driven mainly by mouthOpen (not O viseme). */
+    this._mouthOpenMorphEntries = [];
+    /** Non-mouth morph bindings for fast face tracking during audio. */
+    this._faceMorphBindings = [];
+  }
+
+  _exprLerpFactor(forAudio = false) {
+    if (forAudio) return getLipSyncLerp();
+    return getFaceTrackingLerp();
+  }
+
+  _lipSyncLerp() {
+    return getLipSyncLerp();
+  }
+
+  async init(loadTarget, { onProgress, timeoutMs = 90000 } = {}) {
+    const url =
+      typeof loadTarget === 'string'
+        ? loadTarget
+        : loadTarget?.type === 'blob'
+          ? URL.createObjectURL(loadTarget.value)
+          : loadTarget?.value;
+    const revoke = typeof loadTarget === 'object' && loadTarget?.type === 'blob';
+
+    const { VRMLoaderPlugin, VRMUtils } = await loadVrmModule();
+    const loader = new GLTFLoader();
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+    let gltf;
+    try {
+      gltf = await withTimeout(
+        new Promise((resolve, reject) => {
+          loader.load(
+            url,
+            resolve,
+            (evt) => {
+              if (!onProgress || !evt?.total) return;
+              onProgress(Math.min(99, Math.round((100 * evt.loaded) / evt.total)));
+            },
+            (err) => reject(err || new Error('GLTF load failed'))
+          );
+        }),
+        timeoutMs,
+        'Model download'
+      );
+      onProgress?.(100);
+    } finally {
+      if (revoke) URL.revokeObjectURL(url);
+    }
+
+    this.gltf = gltf;
+    this.vrm = gltf.userData?.vrm ?? null;
+    if (this.vrm) {
+      try {
+        VRMUtils.rotateVRM0(this.vrm);
+      } catch {
+        /* optional */
+      }
+    }
+
+    const root = gltf.scene;
+    this.displayRoot = root;
+    root.traverse((object) => {
+      if (object.isBone && !this.root) this.root = object;
+      if (!object.isMesh) return;
+      const mesh = object;
+      if (mesh.morphTargetDictionary && mesh.morphTargetInfluences) {
+        this.morphTargetMeshes.push(mesh);
+      }
+    });
+
+    root.traverse((obj) => {
+      if (!obj.isMesh) return;
+      obj.frustumCulled = false;
+      obj.visible = true;
+    });
+    preserveModelMaterials(root);
+
+    const em = this.vrm?.expressionManager;
+    if (em?.expressionMap) {
+      this.vrmExprNames = new Set(Object.keys(em.expressionMap));
+    } else if (em?.expressions?.length) {
+      em.expressions.forEach((e) => this.vrmExprNames.add(e.expressionName));
+    }
+    const vrmPresetAlias = { aa: 'a', ih: 'i', ou: 'u', ee: 'e', oh: 'o' };
+    for (const [arkitStyle, vrmName] of Object.entries(vrmPresetAlias)) {
+      if (this.vrmExprNames.has(vrmName)) this.vrmPresetToVrm.set(arkitStyle, vrmName);
+      if (this.vrmExprNames.has(arkitStyle)) this.vrmPresetToVrm.set(arkitStyle, arkitStyle);
+    }
+
+    const { entries, arkitNames } = buildMorphBindings(this.morphTargetMeshes);
+    this.morphBindings = entries;
+    this.mappedArkitNames = arkitNames;
+    this._faceMorphBindings = entries.filter((b) => !isMouthArkit(b.arkitName));
+    this._buildMouthMorphCache();
+
+    return root;
+  }
+
+  _buildMouthMorphCache() {
+    this._mouthMorphEntries = [];
+    this._mouthOpenMorphEntries = [];
+    const seen = new Set();
+    const seenOpen = new Set();
+    for (const mesh of this.morphTargetMeshes) {
+      const dict = mesh.morphTargetDictionary;
+      if (!dict || !mesh.morphTargetInfluences) continue;
+      for (const morphName of Object.keys(dict)) {
+        const idx = dict[morphName];
+        const key = `${mesh.uuid}:${idx}`;
+        if (this._isJawOpenMorph(morphName)) {
+          if (seenOpen.has(key)) continue;
+          seenOpen.add(key);
+          this._mouthOpenMorphEntries.push({ mesh, idx });
+          continue;
+        }
+        const preset = this._matchVroidMouthPreset(morphName);
+        if (!preset) continue;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        this._mouthMorphEntries.push({ mesh, idx, preset });
+      }
+    }
+  }
+
+  _isJawOpenMorph(morphName) {
+    const norm = String(morphName || '').toLowerCase();
+    return /fcl_mth_open|fclmthopen|mth_open|jaw_?open|mouth_?open/i.test(norm);
+  }
+
+  /** VRoid: Fcl_MTH_A is jaw/あ — not the same as ARKit jawOpen on other meshes. */
+  _isVroidVowelMorph(morphName) {
+    return /^fcl_mth_[aieou]$/i.test(String(morphName || '').trim());
+  }
+
+  setExpressionOptions({ enabled, intensity, mouthIntensity, exprSettings, useAudioMouth, audioLip }) {
+    if (enabled != null) this.expressionsEnabled = !!enabled;
+    if (intensity != null) this.exprIntensity = Math.max(0.25, Math.min(5, intensity));
+    if (mouthIntensity != null) this.mouthIntensity = Math.max(0.25, Math.min(5, mouthIntensity));
+    if (exprSettings) this.exprSettings = exprSettings;
+    if (useAudioMouth != null) this.useAudioMouth = !!useAudioMouth;
+    if (audioLip != null) this.audioLip = audioLip;
+  }
+
+  _lerpExpr(key, target, lerp) {
+    const factor = lerp ?? this._exprLerpFactor();
+    const prev = this.smoothed.get(key) ?? target;
+    const next = prev + (target - prev) * factor;
+    this.smoothed.set(key, next);
+    return next;
+  }
+
+  _lerpMorph(key, target, lerp) {
+    const factor = lerp ?? this._exprLerpFactor();
+    const prev = this.morphSmoothed.get(key) ?? target;
+    const next = prev + (target - prev) * factor;
+    this.morphSmoothed.set(key, next);
+    return next;
+  }
+
+  /** EMA-smooth raw MindAR blendshape scores to kill frame-to-frame noise. */
+  _smoothBlendshapeMap(rawMap, lerp = BLENDSHAPE_INPUT_LERP) {
+    const out = new Map();
+    for (const [name, score] of rawMap) {
+      const target = clamp01(Number(score) || 0);
+      const prev = this.blendshapeSmoothed.get(name);
+      const next = prev == null ? target : prev + (target - prev) * lerp;
+      this.blendshapeSmoothed.set(name, next);
+      out.set(name, next);
+    }
+    // Decay keys missing this frame so expressions don't stick.
+    for (const [name, prev] of this.blendshapeSmoothed) {
+      if (out.has(name)) continue;
+      const next = prev * (1 - lerp);
+      if (next < 0.008) this.blendshapeSmoothed.delete(name);
+      else {
+        this.blendshapeSmoothed.set(name, next);
+        out.set(name, next);
+      }
+    }
+    return out;
+  }
+
+  _setMorphInfluence(mesh, idx, target, lerp) {
+    const factor = lerp ?? this._exprLerpFactor();
+    const key = `${mesh.uuid}:inf:${idx}`;
+    const smoothed = this._lerpMorph(key, target, factor);
+    mesh.morphTargetInfluences[idx] = smoothed;
+  }
+
+  _setVrmExpression(name, weight) {
+    const em = this.vrm?.expressionManager;
+    if (!em) return;
+    const vrmName = this.vrmPresetToVrm.get(name) || name;
+    if (!this.vrmExprNames.has(vrmName)) return;
+    const w = clamp01(weight);
+    em.setValue(vrmName, this._lerpExpr(`vrm:${vrmName}`, w));
+  }
+
+  _applyMorphFromMap(arkit, { skipMouth = false, onlyMouth = false, lerp } = {}) {
+    const trackLerp = lerp ?? this._exprLerpFactor(onlyMouth);
+
+    const applyScore = (mesh, arkitName, idx, score) => {
+      if (onlyMouth && !isMouthArkit(arkitName)) return;
+      if (skipMouth && isMouthArkit(arkitName)) return;
+      const globalGain = isMouthArkit(arkitName) ? this.mouthIntensity : this.exprIntensity;
+      const gain = exprGainForArkit(arkitName, this.exprSettings, globalGain);
+      const target = Math.min(1, Math.max(0, score * gain));
+      this._setMorphInfluence(mesh, idx, target, trackLerp);
+    };
+
+    for (const { mesh, arkitName, idx } of this.morphBindings) {
+      const score = arkit.get(arkitName);
+      if (score === undefined) continue;
+      applyScore(mesh, arkitName, idx, score);
+    }
+    for (const mesh of this.morphTargetMeshes) {
+      if (!mesh.morphTargetDictionary || !mesh.morphTargetInfluences) continue;
+      for (const [arkitName, score] of arkit) {
+        if (this.mappedArkitNames.has(arkitName)) continue;
+        const idx = mesh.morphTargetDictionary[arkitName];
+        if (idx === undefined) continue;
+        applyScore(mesh, arkitName, idx, score);
+      }
+    }
+  }
+
+  _applyMorphTargets(arkit) {
+    this._applyMorphFromMap(arkit);
+  }
+
+  _applyAudioMouthMorphs(vrmWeights) {
+    const lipLerp = this._lipSyncLerp();
+    const arkit = mouthWeightsToArkitMap(vrmWeights);
+    if (arkit.size) {
+      this._applyMorphFromMap(arkit, { onlyMouth: true, lerp: lipLerp });
+    }
+    this._applyDirectMouthPresets(vrmWeights, lipLerp);
+  }
+
+  /** Drive morph targets named aa / ih / viseme_* directly (VRoid / custom GLB). */
+  _applyDirectMouthPresets(vrmWeights, lerp) {
+    const mouthLerp = lerp ?? this._lipSyncLerp();
+    for (const mesh of this.morphTargetMeshes) {
+      const dict = mesh.morphTargetDictionary;
+      if (!dict || !mesh.morphTargetInfluences) continue;
+      for (const morphName of Object.keys(dict)) {
+        const norm = morphName.toLowerCase().replace(/[\s._-]+/g, '');
+        let preset = null;
+        if (/fclmtha$/i.test(norm)) preset = 'aa';
+        else if (/fclmthi$/i.test(norm)) preset = 'ih';
+        else if (/fclmthu$/i.test(norm)) preset = 'ou';
+        else if (/fclmthe$/i.test(norm)) preset = 'ee';
+        else if (/fclmtho$/i.test(norm)) preset = 'oh';
+        for (const key of MOUTH_EXPR_KEYS) {
+          if (preset) break;
+          if (norm === key || norm.endsWith(key) || norm.includes(`viseme${key}`)) {
+            preset = key;
+            break;
+          }
+        }
+        if (!preset || vrmWeights[preset] == null) continue;
+        const s = this.exprSettings[preset] || { enabled: true, amount: 1 };
+        const audioDrive = true;
+        if (!s.enabled && !audioDrive) continue;
+        const target = Math.min(
+          1,
+          vrmWeights[preset] * this.mouthIntensity * (Number(s.amount) || 1)
+        );
+        const idx = dict[morphName];
+        this._setMorphInfluence(mesh, idx, target, mouthLerp);
+      }
+    }
+  }
+
+  _applyVrmExpressions(vrmWeights, lerp) {
+    const scaled = applyExprMultiplier(
+      vrmWeights,
+      this.exprSettings,
+      this.exprIntensity
+    );
+    for (const [name, weight] of Object.entries(scaled)) {
+      const w = clamp01(weight);
+      const em = this.vrm?.expressionManager;
+      if (!em) continue;
+      const vrmName = this.vrmPresetToVrm.get(name) || name;
+      if (!this.vrmExprNames.has(vrmName)) continue;
+      em.setValue(vrmName, this._lerpExpr(`vrm:${vrmName}`, w, lerp));
+    }
+  }
+
+  _applyLookAt(arkit) {
+    const lookAt = this.vrm?.lookAt;
+    if (!lookAt?.applier) return;
+    const g = (k) => clamp01(arkit.get(k));
+    const yawTarget =
+      ((g('eyeLookOutLeft') + g('eyeLookInRight')) - (g('eyeLookInLeft') + g('eyeLookOutRight'))) *
+      0.28 *
+      this.exprIntensity;
+    const pitchTarget =
+      ((g('eyeLookUpLeft') + g('eyeLookUpRight')) - (g('eyeLookDownLeft') + g('eyeLookDownRight'))) *
+      0.28 *
+      this.exprIntensity;
+    const lookLerp = Math.min(0.28, this._exprLerpFactor());
+    this._lookYaw += (yawTarget - this._lookYaw) * lookLerp;
+    this._lookPitch += (pitchTarget - this._lookPitch) * lookLerp;
+    if (typeof lookAt.yaw === 'number') lookAt.yaw = this._lookYaw;
+    if (typeof lookAt.pitch === 'number') lookAt.pitch = this._lookPitch;
+    if (lookAt.applier?.lookAt) {
+      const euler = new THREE.Euler(this._lookPitch, this._lookYaw, 0, 'YXZ');
+      lookAt.applier.lookAt(euler);
+    }
+  }
+
+  _matchVroidMouthPreset(morphName) {
+    const raw = String(morphName || '').trim();
+    const norm = raw.toLowerCase();
+    if (this._isJawOpenMorph(morphName)) return null;
+    if (/neutral|_close|angry|fun|sorrow|surprise|relaxed|_up$|_down$|_large|_small|skin/i.test(norm)) {
+      return null;
+    }
+    if (this._isVroidVowelMorph(raw)) {
+      const letter = norm.slice(-1);
+      return { a: 'aa', i: 'ih', u: 'ou', e: 'ee', o: 'oh' }[letter] || null;
+    }
+    for (const { preset, re } of VROID_MOUTH_RULES) {
+      if (re.test(norm)) return preset;
+    }
+    const n = norm.replace(/[\s._-]+/g, '');
+    if (n === 'fclmtha' || n === 'aa' || n === 'a') return 'aa';
+    if (n === 'fclmthi' || n === 'ih' || n === 'i') return 'ih';
+    if (n === 'fclmthu' || n === 'ou' || n === 'u') return 'ou';
+    if (n === 'fclmthe' || n === 'ee' || n === 'e') return 'ee';
+    if (n === 'fclmtho' || n === 'oh' || n === 'o') return 'oh';
+    return null;
+  }
+
+  /** Fast mouth apply — vowel shapes drive lips; jaw only opens for open vowels. */
+  _applyAudioMouthCached(mouth) {
+    const lipLerp = this._lipSyncLerp();
+    const cfg = getLipSyncConfig();
+    const closeLerp = Math.min(0.65, lipLerp * cfg.closeBoost);
+    const mix = cfg.secondaryMix;
+    const jawAmt = cfg.jawOpen;
+
+    const scaled = {};
+    const jawOpen = clamp01(mouth.mouthOpen ?? 0);
+    for (const key of MOUTH_EXPR_KEYS) {
+      scaled[key] = clamp01((mouth[key] || 0) * this.mouthIntensity);
+    }
+
+    let dominant = MOUTH_EXPR_KEYS[0];
+    let dominantV = scaled[dominant] || 0;
+    for (const key of MOUTH_EXPR_KEYS) {
+      if ((scaled[key] || 0) > dominantV) {
+        dominantV = scaled[key];
+        dominant = key;
+      }
+    }
+
+    const jawTarget = clamp01(
+      (dominant === 'aa' ? scaled.aa * 0.7 : scaled.aa * 0.15) * jawAmt +
+        (dominant === 'ee' || dominant === 'ih' ? jawOpen * 0.12 : 0) * jawAmt +
+        jawOpen * (dominant === 'aa' ? 0.3 : 0.08) * jawAmt
+    );
+
+    for (const { mesh, idx } of this._mouthOpenMorphEntries) {
+      const target = clamp01(jawTarget * this.mouthIntensity);
+      const cur = mesh.morphTargetInfluences[idx] || 0;
+      const lerp = target < cur ? closeLerp : lipLerp;
+      mesh.morphTargetInfluences[idx] = cur + (target - cur) * lerp;
+    }
+
+    for (const { mesh, idx, preset } of this._mouthMorphEntries) {
+      const base = scaled[preset] || 0;
+      const target = preset === dominant ? base : base * mix;
+      const cur = mesh.morphTargetInfluences[idx] || 0;
+      const lerp = target < cur ? closeLerp : lipLerp;
+      mesh.morphTargetInfluences[idx] = cur + (target - cur) * lerp;
+    }
+
+    const em = this.vrm?.expressionManager;
+    if (!em) return;
+    for (const key of MOUTH_EXPR_KEYS) {
+      const vrmName = this.vrmPresetToVrm.get(key) || key;
+      if (!this.vrmExprNames.has(vrmName)) continue;
+      const base = scaled[key];
+      const target = key === dominant ? base : base * mix;
+      const prev = em.getValue(vrmName) ?? 0;
+      const lerp = target < prev ? closeLerp : lipLerp;
+      em.setValue(vrmName, prev + (target - prev) * lerp);
+    }
+  }
+
+  /** Mouth from audio — one lightweight pass per frame (record.html style). */
+  updateAudioLipSync() {
+    if (!this.useAudioMouth || !this.audioLip?.enabled || !this.audioLip.isPlaying()) {
+      return;
+    }
+    this._applyAudioMouthCached(this.audioLip.getMouthWeights());
+  }
+
+  /**
+   * Live face (eyes, brows, smile…) while audio drives mouth — cached bindings only.
+   */
+  updateFaceExpressionsLive(blendshapes) {
+    if (!this.expressionsEnabled || !blendshapes?.categories?.length) return;
+
+    const raw = new Map();
+    for (const cat of blendshapes.categories) {
+      raw.set(cat.categoryName, cat.score);
+    }
+    const arkit = this._smoothBlendshapeMap(raw);
+
+    for (const { mesh, arkitName, idx } of this._faceMorphBindings) {
+      const score = arkit.get(arkitName);
+      if (score === undefined) continue;
+      const gain = exprGainForArkit(arkitName, this.exprSettings, this.exprIntensity);
+      const target = Math.min(1, Math.max(0, score * gain));
+      this._setMorphInfluence(mesh, idx, target);
+    }
+
+    const scaled = applyExprMultiplier(
+      arkitToVrmExpressionWeights(arkit),
+      this.exprSettings,
+      this.exprIntensity
+    );
+    for (const name of FACE_VRM_EXPR_KEYS) {
+      const weight = scaled[name];
+      if (weight === undefined) continue;
+      this._setVrmExpression(name, weight);
+    }
+    this._applyLookAt(arkit);
+  }
+
+  updateBlendshapes(blendshapes) {
+    if (!blendshapes?.categories) return;
+
+    const raw = new Map();
+    for (const cat of blendshapes.categories) {
+      raw.set(cat.categoryName, cat.score);
+    }
+    const arkit = this._smoothBlendshapeMap(raw);
+
+    const vrmWeights = arkitToVrmExpressionWeights(arkit);
+    const audioMouth =
+      this.useAudioMouth && this.audioLip?.enabled && this.audioLip.isPlaying();
+
+    if (!this.expressionsEnabled && !audioMouth) return;
+
+    if (audioMouth) {
+      if (this.expressionsEnabled) {
+        this._applyMorphFromMap(arkit, { skipMouth: true });
+        const scaled = applyExprMultiplier(vrmWeights, this.exprSettings, this.exprIntensity);
+        for (const [name, weight] of Object.entries(scaled)) {
+          if (MOUTH_EXPR_KEYS.includes(name)) continue;
+          this._setVrmExpression(name, weight);
+        }
+        this._applyLookAt(arkit);
+      }
+      return;
+    }
+
+    this._applyMorphTargets(arkit);
+    this._applyVrmExpressions(vrmWeights);
+    this._applyLookAt(arkit);
+  }
+
+  fadeExpressions() {
+    for (const key of [...this.smoothed.keys()]) {
+      const prev = this.smoothed.get(key);
+      const next = prev * 0.85;
+      this.smoothed.set(key, next);
+      if (next < 0.01) this.smoothed.delete(key);
+    }
+    const em = this.vrm?.expressionManager;
+    if (em) {
+      for (const name of this.vrmExprNames) {
+        try {
+          em.setValue(name, 0);
+        } catch {
+          /* skip */
+        }
+      }
+    }
+  }
+
+  updateVrm(delta) {
+    if (this.vrm?.update) this.vrm.update(delta);
+  }
+}
 
 let mindarThree = null;
 let renderer = null;
@@ -101,6 +739,9 @@ let camera = null;
 let faceMesh = null;
 let faceAnchor = null;
 let modelPivot = null;
+let _smoothAnchorPos = null;
+let _smoothAnchorQuat = null;
+let _anchorSmoothReady = false;
 let avatar = null;
 let modelLoaded = false;
 let running = false;
@@ -120,6 +761,8 @@ let rawCameraStream = null;
 let rawOwnsCamera = false;
 let rawTick = null;
 let rawStartedAt = 0;
+let urlJobRecording = false;
+let finishingOutput = false;
 
 function loadPlacement() {
   try {
@@ -441,8 +1084,52 @@ function createFaceStyleTexture() {
 }
 
 /** Same as blender.html — avoids washing out original GLB/VRM colors. */
+let hemiLight = null;
+let keyLight = null;
+
 function addSceneLights() {
-  scene.add(new THREE.HemisphereLight(0xffffff, 0xbbbbff, 1));
+  hemiLight = new THREE.HemisphereLight(0xffffff, 0xbbbbff, 1);
+  scene.add(hemiLight);
+  keyLight = new THREE.DirectionalLight(0xffffff, 0.85);
+  keyLight.position.set(0.35, 1.2, 1.4);
+  scene.add(keyLight);
+  applyAvatarLook();
+}
+
+/** Brightness / contrast from face-follow panel (default 1 = normal). */
+function applyAvatarLook() {
+  const b = Math.max(0.4, Math.min(2.5, Number($('avatar-bright')?.value) || 1));
+  const c = Math.max(0.5, Math.min(1.8, Number($('avatar-contrast')?.value) || 1));
+
+  if (hemiLight) hemiLight.intensity = b;
+  if (keyLight) keyLight.intensity = 0.85 * b;
+
+  // CSS filter always affects what you see (VRM/MToon often ignores scene lights).
+  const canvas = renderer?.domElement;
+  if (canvas) {
+    canvas.style.filter =
+      Math.abs(b - 1) < 0.001 && Math.abs(c - 1) < 0.001
+        ? 'none'
+        : `brightness(${b}) contrast(${c})`;
+  }
+
+  // Also tint mesh colors so recorded frames pick up brightness.
+  const root = avatar?.displayRoot ?? avatar?.vrm?.scene ?? avatar?.gltf?.scene;
+  if (!root) return;
+  root.traverse((obj) => {
+    if (!obj.isMesh || !obj.material) return;
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const mat of mats) {
+      if (!mat?.color?.isColor) continue;
+      if (!mat.userData._lookColor) mat.userData._lookColor = mat.color.clone();
+      const base = mat.userData._lookColor;
+      mat.color.setRGB(
+        0.5 + (base.r * b - 0.5) * c,
+        0.5 + (base.g * b - 0.5) * c,
+        0.5 + (base.b * b - 0.5) * c
+      );
+    }
+  });
 }
 
 function addFaceMesh() {
@@ -468,6 +1155,7 @@ function addFaceMesh() {
 
   scene.add(faceMesh);
   setFaceMeshStyle(showMeshInput?.checked === true);
+  updateFaceShellVisibility();
 }
 
 function setFaceMeshStyle(showUvDebug) {
@@ -489,24 +1177,95 @@ function setFaceMeshStyle(showUvDebug) {
 
 function ensureTransparentCanvas() {
   if (!renderer) return;
-  renderer.setClearColor(0x000000, 0);
   renderer.toneMapping = THREE.NoToneMapping;
   if ('toneMappingExposure' in renderer) renderer.toneMappingExposure = 1;
   renderer.domElement.style.background = 'transparent';
-  if (scene) scene.background = null;
+  // Clear color is owned by syncThreeBackground (transparent vs solid).
+  applyAvatarLook();
+}
+
+/**
+ * Solid color:
+ *  - CSS overlay between video and canvas (works when WebGL has alpha)
+ *  - scene.background (works when WebGL canvas is opaque)
+ * Never alter MindAR video layout — that breaks face-mesh alignment.
+ */
+function syncThreeBackground() {
+  background?.ensureMounted?.();
+  background?.apply?.();
+
+  if (!scene || !renderer) return;
+  const mode = background?.config?.mode || 'camera';
+  const color = background?.config?.color || '#0a0e14';
+
+  if (mode === 'color') {
+    let threeColor;
+    try {
+      threeColor = new THREE.Color(color);
+    } catch {
+      threeColor = new THREE.Color(0x0a0e14);
+    }
+    scene.background = threeColor;
+    renderer.setClearColor(threeColor, 1);
+  } else {
+    scene.background = null;
+    renderer.setClearColor(0x000000, 0);
+    renderer.domElement.style.background = 'transparent';
+  }
+}
+
+function wireBackgroundCallbacks() {
+  if (!background) return;
+  background.onChange = () => {
+    syncThreeBackground();
+  };
+  syncThreeBackground();
+}
+
+function getSelectedRecordDevice() {
+  return $('record-device')?.value || 'auto';
+}
+
+/**
+ * Letterbox the live container to the device aspect.
+ * Only trigger MindAR's own _resize — never setSize/camera.aspect yourself
+ * (that stretches the UV face mesh vs the camera feed).
+ */
+function applyDevicePreview() {
+  if (!container) return;
+  const key = getSelectedRecordDevice();
+  if (!key || key === 'auto') {
+    container.classList.remove('device-preview');
+    container.removeAttribute('data-device');
+  } else {
+    container.classList.add('device-preview');
+    container.setAttribute('data-device', key);
+  }
+  // Wait for CSS layout, then let MindAR re-cover video + canvas together.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+  });
+}
+
+function getRecordOutputSize() {
+  const fallbackW = container?.clientWidth || 1280;
+  const fallbackH = container?.clientHeight || 720;
+  return resolveRecordSize(getSelectedRecordDevice(), fallbackW, fallbackH);
 }
 
 /** Paint composite after WebGL render so mesh + model appear in the recording. */
 function paintRecordFrame() {
   if (!faceRecorder || !running || !mindarThree?.video || !renderer) return;
-  const w = container.clientWidth;
-  const h = container.clientHeight;
+  const { w, h } = getRecordOutputSize();
   faceRecorder.paintFrame(mindarThree.video, renderer.domElement, background, w, h);
 }
 
 async function startRecordingWithOptions() {
   if (!running || !faceRecorder) return;
-  const withAudio = $('record-with-audio')?.checked === true && audioLip?.hasAudio();
+  const withAudio = !!audioLip?.hasAudio();
+  if (withAudio && $('record-with-audio')) $('record-with-audio').checked = true;
   if (withAudio) {
     if ($('audio-lip-sync')) $('audio-lip-sync').checked = true;
     audioLip.enabled = true;
@@ -517,6 +1276,15 @@ async function startRecordingWithOptions() {
     } catch (e) {
       console.warn('Audio play failed:', e);
     }
+    audioLip.setOnEnded(() => {
+      finishRecordedVideo().catch((err) => {
+        console.error(err);
+        const statusEl = $('record-status');
+        if (statusEl) statusEl.textContent = `Save failed: ${err.message}`;
+      });
+    });
+  } else {
+    audioLip?.setOnEnded(null);
   }
   renderer.render(scene, camera);
   paintRecordFrame();
@@ -526,6 +1294,10 @@ async function startRecordingWithOptions() {
   }
   await faceRecorder.start(stream);
   updateRecordUi();
+  if (withAudio) {
+    const statusEl = $('record-status');
+    if (statusEl) statusEl.textContent = 'Record: recording — saves when audio ends';
+  }
 }
 
 function syncVideoFeed() {
@@ -563,27 +1335,36 @@ function keepModelVisible() {
   if (faceAnchor?.group) faceAnchor.group.visible = true;
   if (modelPivot) {
     modelPivot.visible = true;
-    modelPivot.scale.set(1, 1, 1);
   }
 
-  const root = avatar?.displayRoot ?? avatar?.vrm?.scene ?? avatar?.gltf?.scene;
-  if (root) {
-    root.visible = true;
-    root.traverse((o) => {
-      if (!o.isMesh) return;
-      o.frustumCulled = false;
-      o.visible = true;
-    });
-    applyBodyPartVisibility();
-  }
-  updateFaceShellVisibility();
+  // Do NOT force every mesh visible each frame — that fights body-part toggles
+  // and causes flicker / random-looking pops. Visibility is owned by applyBodyPartVisibility.
 }
 
-/** Hide colorful MindAR shell when avatar is on (stops “mask on top of face”). */
+/** Dampen MindAR face-anchor pose to reduce fast random head motion. */
+function smoothFaceAnchorPose() {
+  const g = faceAnchor?.group;
+  if (!g || !modelLoaded) return;
+
+  if (!_anchorSmoothReady || !_smoothAnchorPos || !_smoothAnchorQuat) {
+    _smoothAnchorPos = g.position.clone();
+    _smoothAnchorQuat = g.quaternion.clone();
+    _anchorSmoothReady = true;
+    return;
+  }
+
+  _smoothAnchorPos.lerp(g.position, getFaceMotionLerp());
+  _smoothAnchorQuat.slerp(g.quaternion, getFaceMotionLerp());
+  g.position.copy(_smoothAnchorPos);
+  g.quaternion.copy(_smoothAnchorQuat);
+}
+
+/** Hide colorful MindAR shell when avatar is on, or when user unchecks Show face mesh. */
 function updateFaceShellVisibility() {
   if (!faceMesh) return;
+  const showMesh = showFaceMeshInput?.checked !== false;
   const showDebug = showMeshInput?.checked === true;
-  faceMesh.visible = !modelLoaded || showDebug;
+  faceMesh.visible = showMesh && (!modelLoaded || showDebug);
 }
 
 let _exprOptsCache = null;
@@ -603,10 +1384,14 @@ function getExpressionOptions() {
     app.audioLipSyncMultiplier,
     app.mouthIntensity,
     app.faceIntensity,
+    app.eyesIntensity,
     app.expressionsEnabled,
     app.mouthEnabled,
     app.eyesEnabled,
     app.audioLipSyncEnabled,
+    getFaceTrackingLerp(),
+    getLipSyncLerp(),
+    getFaceMotionLerp(),
   ].join('|');
   if (_exprOptsCache && key === _exprOptsCacheKey) return _exprOptsCache;
 
@@ -633,7 +1418,13 @@ function getExpressionOptions() {
 function updateRecordUi() {
   const st = faceRecorder?.state || 'idle';
   const el = $('record-status');
-  if (el) el.textContent = `Record: ${st}`;
+  const { w, h, label } = getRecordOutputSize();
+  if (el) {
+    el.textContent =
+      st === 'idle'
+        ? `Record: idle · ${label} ${w}×${h} · exports .mp4`
+        : `Record: ${st} · ${label} ${w}×${h}`;
+  }
   const busy = st === 'recording' || st === 'paused';
   if ($('btn-rec-start')) $('btn-rec-start').disabled = !running || busy;
   if ($('btn-rec-with-audio')) {
@@ -646,6 +1437,17 @@ function updateRecordUi() {
 
 function onLoop() {
   keepModelVisible();
+  smoothFaceAnchorPose();
+  // Re-assert solid color each frame in case MindAR resets scene.background.
+  if (background?.config?.mode === 'color' && scene && renderer) {
+    try {
+      const threeColor = new THREE.Color(background.config.color || '#0a0e14');
+      scene.background = threeColor;
+      renderer.setClearColor(threeColor, 1);
+    } catch {
+      /* ignore */
+    }
+  }
 
   const estimate = mindarThree?.getLatestEstimate?.();
   if (avatar) {
@@ -683,15 +1485,11 @@ async function setup() {
   addSceneLights();
 
   if (!background) background = new FaceBackground(container);
-  else background.apply();
-  if (background && !background.onScreenShareChange) {
-    background.onScreenShareChange = () => {
-      updateBgScreenUi();
-      if ($('bg-mode') && background.config) {
-        $('bg-mode').value = background.config.mode;
-      }
-    };
+  else {
+    background.ensureMounted();
+    background.apply();
   }
+  wireBackgroundCallbacks();
 
   if (!faceRecorder) faceRecorder = new FaceRecorder();
 
@@ -749,7 +1547,7 @@ function updateRawSourceUi() {
   if (hint) {
     hint.textContent = name
       ? `Tracking will use “${name}”. The live camera stays off.`
-      : 'Pick a saved recording to track without the live camera.';
+      : 'Choose a saved recording to track without the live camera.';
   }
 }
 
@@ -770,9 +1568,7 @@ async function refreshRawList(preferName = '') {
     }
     updateRawSourceUi();
     if (!rawRecorder) {
-      setRawStatus(
-        names.length ? `${names.length} saved in recordings/` : 'No saved recordings yet'
-      );
+      setRawStatus(names.length ? `${names.length} saved in assets/recordings/` : 'No saved recordings yet');
     }
     return names;
   } catch (err) {
@@ -873,8 +1669,12 @@ async function stopRawCapture() {
   try {
     const saved = await saveRawVideo(name, blob);
     if ($('raw-name')) $('raw-name').value = saved;
-    await refreshRawList(saved);
-    setRawStatus(`Saved recordings/${saved}.webm`);
+    try {
+      await refreshRawList(saved);
+    } catch (err) {
+      console.error(err);
+    }
+    setRawStatus(`Saved assets/recordings/${saved}.webm`);
   } catch (err) {
     console.error(err);
     setRawStatus(`Save failed: ${err.message}`);
@@ -907,6 +1707,7 @@ async function startFromRecording(name) {
   await video.play();
   video.addEventListener('ended', () => {
     video.pause();
+    if (urlJobRecording) finishRecordedVideo().catch(console.error);
   });
 
   const media = navigator.mediaDevices;
@@ -965,8 +1766,9 @@ async function startTracking() {
   }
   syncVideoFeed();
   mindarThree.video?.play?.().catch(() => {});
+  background?.ensureMounted?.();
   background?.refresh();
-  requestAnimationFrame(() => background?.refresh());
+  syncThreeBackground();
 
   running = true;
   renderer.setAnimationLoop(onLoop);
@@ -977,11 +1779,15 @@ async function startTracking() {
   setRecordPanelUnlocked(true);
   applyPlacement();
   background?.refresh();
+  syncThreeBackground();
+  applyDevicePreview();
   updateRecordUi();
   const sourceLabel = selected ? `recording “${selected}”` : 'live camera';
   setStatus(`<strong>Step 1 OK:</strong> Tracking ${sourceLabel}`, true);
   setHud('Load model (step 2) · sensitivity on Settings page');
 }
+
+let _modelLoadToken = 0;
 
 async function loadModelFace() {
   if (!running || !modelPivot || !faceAnchor) {
@@ -989,46 +1795,62 @@ async function loadModelFace() {
     return;
   }
 
+  const token = ++_modelLoadToken;
   btnModel.disabled = true;
   try {
     const modelSelect = $('model-select');
     if (modelSelect) setSelectedModelId(modelSelect.value);
 
+    setStatus('Resolving model…', false);
     const source = await resolveModelSource();
-    setStatus(`Loading <em>${source.name}</em>…`, false);
+    if (token !== _modelLoadToken) return;
+
+    const via = source.fromFallback ? ' · CDN fallback' : '';
+    setStatus(`Loading <em>${source.name}</em>…${via}`, false);
 
     modelPivot.clear();
 
     avatar = new FaceAvatar();
-    const sceneRoot = await avatar.init(source);
+    const sceneRoot = await avatar.init(source, {
+      timeoutMs: 90000,
+      onProgress: (pct) => {
+        if (token !== _modelLoadToken) return;
+        setStatus(`Loading <em>${source.name}</em>… ${pct}%${via}`, false);
+      },
+    });
+    if (token !== _modelLoadToken) return;
+
     avatar.setExpressionOptions(getExpressionOptions());
 
     applyAutoFitToFace(sceneRoot, avatar.vrm);
     modelPivot.add(sceneRoot);
     applyPlacement();
     applyBodyPartVisibility();
+    applyAvatarLook();
 
     modelLoaded = true;
+    _anchorSmoothReady = false;
     keepModelVisible();
     setBodyPartsUnlocked(true);
     setFaceMeshStyle(showMeshInput?.checked === true);
     updateFaceShellVisibility();
-    background?.refresh();
-    requestAnimationFrame(() => background?.refresh());
+    applyBodyPartVisibility();
 
     setStatus('<strong>Step 2 OK:</strong> Model on anchor — enter values below', true);
     const exprCount = avatar.vrmExprNames?.size ?? 0;
     const morphMapped = avatar.morphBindings?.length ?? 0;
     const sc = sceneRoot.scale.x.toFixed(2);
     setHud(
-      `Model: ${source.name}\nScene scale: ${sc}\nMeshes: ${avatar.morphTargetMeshes.length}\nMapped morphs: ${morphMapped}\nVRM expr: ${exprCount}`
+      `Model: ${source.name}${via}\nScene scale: ${sc}\nMeshes: ${avatar.morphTargetMeshes.length}\nMapped morphs: ${morphMapped}\nVRM expr: ${exprCount}`
     );
   } catch (err) {
+    if (token !== _modelLoadToken) return;
     console.error(err);
-    setStatus(`Load failed: ${err.message}`, false);
-    setHud(String(err.message));
+    const msg = err?.message || String(err);
+    setStatus(`Load failed: ${msg}`, false);
+    setHud(msg);
   } finally {
-    btnModel.disabled = false;
+    if (token === _modelLoadToken) btnModel.disabled = false;
   }
 }
 
@@ -1056,16 +1878,21 @@ async function stopAll() {
   faceMesh = null;
   faceAnchor = null;
   modelPivot = null;
+  _smoothAnchorPos = null;
+  _smoothAnchorQuat = null;
+  _anchorSmoothReady = false;
   avatar = null;
   faceStyleTex = null;
   faceUvTex = null;
   if (faceRecorder?.state !== 'idle') {
     faceRecorder.stop().then((blob) => {
-      if (blob) faceRecorder.download(blob);
+      if (blob) {
+        const { label } = getRecordOutputSize();
+        faceRecorder.download(blob, `face-follow-${label}-${Date.now()}`);
+      }
     });
   }
   audioLip?.stop();
-  background?.stopScreenShare?.();
   stopRawPlayback();
   container.innerHTML = '';
   background = null;
@@ -1090,40 +1917,153 @@ function setRecordPanelUnlocked(on) {
 async function initModelDropdown() {
   const sel = $('model-select');
   await populateModelSelect(sel);
-  sel?.addEventListener('change', () => {
-    setSelectedModelId(sel.value);
-    if (modelLoaded && running) {
-      loadModelFace().catch((e) => {
-        console.error(e);
-        setStatus(`Reload failed: ${e.message}`, false);
-      });
-    }
-  });
+  if (sel && !sel.dataset.boundChange) {
+    sel.dataset.boundChange = '1';
+    sel.addEventListener('change', () => {
+      setSelectedModelId(sel.value);
+      if (modelLoaded && running) {
+        loadModelFace().catch((e) => {
+          console.error(e);
+          setStatus(`Reload failed: ${e.message}`, false);
+        });
+      }
+    });
+  }
+  if (!window.__faceFollowModelsFocusBound) {
+    window.__faceFollowModelsFocusBound = true;
+    const refresh = () => {
+      populateModelSelect($('model-select')).catch(() => {});
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refresh();
+    });
+  }
 }
 
-function updateBgScreenUi() {
-  const active = background?.isScreenActive?.() === true;
-  const startBtn = $('bg-screen-start');
-  const stopBtn = $('bg-screen-stop');
-  const statusEl = $('bg-screen-status');
-  if (startBtn) startBtn.disabled = active;
-  if (stopBtn) stopBtn.disabled = !active;
-  if (statusEl) statusEl.textContent = active ? 'Screen: sharing' : 'Screen: off';
-  if ($('bg-mode') && active) $('bg-mode').value = 'screen';
+function syncSensitivityInputsFromSettings() {
+  const s = loadAppSettings();
+  const sens = s.sensitivity || {};
+  const smooth = s.smoothing || {};
+  const lip = s.lipSync || {};
+  const setVal = (id, v) => {
+    const el = $(id);
+    if (el && Number.isFinite(Number(v))) el.value = String(v);
+  };
+  setVal('sens-eyes', sens.eyes ?? 1);
+  setVal('sens-mouth', sens.mouth ?? 1);
+  setVal('sens-expr', sens.expressions ?? 1);
+  setVal('sens-lips', sens.audioLipSync ?? 1.8);
+  setVal('smooth-face', smooth.face ?? 0.18);
+  setVal('smooth-motion', smooth.faceMotion ?? 0.2);
+  setVal('smooth-lips', smooth.lipSync ?? 0.2);
+  setVal('lip-jaw', lip.jawOpen ?? 0.35);
+  setVal('lip-vowel', lip.vowelOpen ?? 0.48);
+  setVal('lip-silence', lip.silenceGate ?? 0.016);
+  setVal('lip-cons', lip.consonantClose ?? 0.82);
+  setVal('lip-close', lip.closeBoost ?? 2.1);
+  setVal('lip-blend', lip.secondaryMix ?? 0.14);
+}
+
+let _applyingSensitivity = false;
+
+function applySensitivityFromInputs() {
+  const num = (id, fallback) => {
+    const v = Number($(id)?.value);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  _applyingSensitivity = true;
+  try {
+    patchAppSettings({
+      sensitivity: {
+        eyes: num('sens-eyes', 1),
+        mouth: num('sens-mouth', 1),
+        expressions: num('sens-expr', 1),
+        audioLipSync: num('sens-lips', 1.8),
+      },
+      smoothing: {
+        face: num('smooth-face', 0.18),
+        faceMotion: num('smooth-motion', 0.2),
+        lipSync: num('smooth-lips', 0.2),
+      },
+      lipSync: {
+        jawOpen: num('lip-jaw', 0.35),
+        vowelOpen: num('lip-vowel', 0.48),
+        silenceGate: num('lip-silence', 0.016),
+        consonantClose: num('lip-cons', 0.82),
+        closeBoost: num('lip-close', 2.1),
+        secondaryMix: num('lip-blend', 0.14),
+      },
+    });
+    invalidateExpressionOptionsCache();
+    const app = getAppExpressionSensitivities();
+    if (audioLip) {
+      audioLip.setIntensity(app.audioLipSyncMultiplier);
+      audioLip.rebuildPhonemeTimeline();
+    }
+    if (avatar) avatar.setExpressionOptions(getExpressionOptions());
+  } finally {
+    _applyingSensitivity = false;
+  }
+}
+
+function bindSensitivityPanel() {
+  syncSensitivityInputsFromSettings();
+  hydrateAppSettings().then(() => syncSensitivityInputsFromSettings());
+
+  const ids = [
+    'sens-eyes',
+    'sens-mouth',
+    'sens-expr',
+    'sens-lips',
+    'smooth-face',
+    'smooth-motion',
+    'smooth-lips',
+    'lip-jaw',
+    'lip-vowel',
+    'lip-silence',
+    'lip-cons',
+    'lip-close',
+    'lip-blend',
+  ];
+  for (const id of ids) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener('input', applySensitivityFromInputs);
+    el.addEventListener('change', applySensitivityFromInputs);
+  }
+
+  const onSettingsExternal = () => {
+    if (_applyingSensitivity) return;
+    invalidateAppSettingsCache();
+    invalidateExpressionOptionsCache();
+    syncSensitivityInputsFromSettings();
+    const app = getAppExpressionSensitivities();
+    if (audioLip) {
+      audioLip.setIntensity(app.audioLipSyncMultiplier);
+      audioLip.rebuildPhonemeTimeline();
+    }
+    if (avatar) avatar.setExpressionOptions(getExpressionOptions());
+  };
+
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'edge_ai_settings_v1') return;
+    onSettingsExternal();
+  });
+  window.addEventListener('edge-ai-settings', onSettingsExternal);
 }
 
 function bindExtendedUi() {
   if (!audioLip) audioLip = new AudioLipSync();
   if (!background && container) background = new FaceBackground(container);
-  if (background) {
-    background.onScreenShareChange = () => {
-      updateBgScreenUi();
-      if ($('bg-mode') && background.config) {
-        $('bg-mode').value = background.config.mode;
-      }
-    };
-  }
+  wireBackgroundCallbacks();
   initModelDropdown().catch(console.error);
+
+  applyDevicePreview();
+  $('record-device')?.addEventListener('change', () => {
+    applyDevicePreview();
+    updateRecordUi();
+  });
 
   $('bg-mode')?.addEventListener('change', () => {
     const mode = $('bg-mode').value;
@@ -1139,17 +2079,19 @@ function bindExtendedUi() {
     background?.setConfig({ mode });
     _bgImageEl = background?.getImageElement() ?? null;
     faceRecorder?.setBackdropImage(_bgImageEl);
-    background?.refresh();
+    syncThreeBackground();
   });
   $('bg-color')?.addEventListener('input', () => {
     background?.stopScreenShare?.();
     updateBgScreenUi();
     background?.setConfig({ mode: 'color', color: $('bg-color').value });
     if ($('bg-mode')) $('bg-mode').value = 'color';
+    syncThreeBackground();
   });
   $('bg-blur')?.addEventListener('input', () => {
     background?.setConfig({ mode: 'blur', blurPx: Number($('bg-blur').value) });
     if ($('bg-mode')) $('bg-mode').value = 'blur';
+    syncThreeBackground();
   });
   $('bg-image-file')?.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
@@ -1162,6 +2104,7 @@ function bindExtendedUi() {
       _bgImageEl = background.getImageElement();
       faceRecorder?.setBackdropImage(_bgImageEl);
       background.refresh();
+      syncThreeBackground();
     };
     if (background.bgImage.complete) syncBg();
     else background.bgImage.onload = syncBg;
@@ -1172,35 +2115,21 @@ function bindExtendedUi() {
     faceRecorder?.setBackdropImage(null);
     if ($('bg-mode')) $('bg-mode').value = 'camera';
     background?.refresh();
-  });
-  $('bg-screen-start')?.addEventListener('click', async () => {
-    const statusEl = $('bg-screen-status');
-    try {
-      if (statusEl) statusEl.textContent = 'Screen: requesting…';
-      await background?.startScreenShare?.();
-      if ($('bg-mode')) $('bg-mode').value = 'screen';
-      background?.refresh();
-      updateBgScreenUi();
-    } catch (err) {
-      console.error(err);
-      if (statusEl) statusEl.textContent = `Screen: ${err.message}`;
-      background?.stopScreenShare?.();
-      background?.setConfig?.({ mode: 'camera' });
-      if ($('bg-mode')) $('bg-mode').value = 'camera';
-      updateBgScreenUi();
-    }
-  });
-  $('bg-screen-stop')?.addEventListener('click', () => {
-    background?.stopScreenShare?.();
-    if ($('bg-mode')) $('bg-mode').value = 'camera';
-    background?.setConfig({ mode: 'camera' });
-    updateBgScreenUi();
+    syncThreeBackground();
   });
 
   if ($('bg-mode') && background) $('bg-mode').value = background.config.mode;
   if ($('bg-color') && background) $('bg-color').value = background.config.color;
   if ($('bg-blur') && background) $('bg-blur').value = background.config.blurPx;
-  updateBgScreenUi();
+  updateRecordUi();
+
+  bindSensitivityPanel();
+
+  const applyLook = () => applyAvatarLook();
+  $('avatar-bright')?.addEventListener('input', applyLook);
+  $('avatar-bright')?.addEventListener('change', applyLook);
+  $('avatar-contrast')?.addEventListener('input', applyLook);
+  $('avatar-contrast')?.addEventListener('change', applyLook);
 
   $('audio-file')?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
@@ -1269,25 +2198,212 @@ function bindExtendedUi() {
     }
     updateRecordUi();
   });
-  $('btn-rec-stop')?.addEventListener('click', async () => {
-    const statusEl = $('record-status');
+  $('btn-rec-stop')?.addEventListener('click', () => {
+    finishRecordedVideo().catch((err) => {
+      console.error(err);
+      const statusEl = $('record-status');
+      if (statusEl) statusEl.textContent = `Save failed: ${err.message}`;
+    });
+  });
+}
+
+function showOutputUrl(path) {
+  const box = $('output-url');
+  if (!box || !path) return;
+  const href = new URL(path.replace(/^\.\//, ''), document.baseURI).href;
+  box.hidden = false;
+  box.replaceChildren();
+  box.append('Video URL: ');
+  const link = document.createElement('a');
+  link.href = href;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.textContent = href;
+  box.append(link);
+}
+
+async function finishRecordedVideo() {
+  if (finishingOutput || !faceRecorder || faceRecorder.state === 'idle') return;
+  finishingOutput = true;
+  urlJobRecording = false;
+  const statusEl = $('record-status');
+  try {
     faceRecorder.onConvertProgress = (pct) => {
       if (statusEl) statusEl.textContent = `Converting to MP4… ${pct}%`;
     };
     if (statusEl) statusEl.textContent = 'Stopping…';
     const blob = await faceRecorder.stop();
     faceRecorder.onConvertProgress = null;
-    audioLip.stop();
+    audioLip?.stop();
     updateRecordUi();
-    if (blob) {
-      faceRecorder.download(blob, `face-follow-${Date.now()}`);
-      if (statusEl) {
-        statusEl.textContent = blob.type.includes('mp4')
-          ? 'Saved as MP4'
-          : 'Saved (WebM — MP4 transcode unavailable)';
+    if (!blob) return;
+    const { w, h, label } = getRecordOutputSize();
+    faceRecorder.download(blob, `face-follow-${label}-${w}x${h}-${Date.now()}`);
+    if (statusEl) statusEl.textContent = 'Saving video URL…';
+    const url = await saveOutputVideo(blob);
+    const videoUrl = new URL(url.replace(/^\.\//, ''), document.baseURI).href;
+    showOutputUrl(url);
+    let webhookNote = '';
+    if (readJobQuery().webhook) {
+      if (statusEl) statusEl.textContent = 'Notifying webhook…';
+      try {
+        await notifyWebhook(videoUrl);
+        webhookNote = ' Webhook sent.';
+      } catch (err) {
+        console.error(err);
+        webhookNote = ` Webhook failed: ${err.message}`;
       }
     }
+    const saved = blob.type.includes('mp4')
+      ? `Saved as MP4 (${label} ${w}×${h})`
+      : `Saved WebM (${label} ${w}×${h}) — MP4 transcode unavailable`;
+    if (statusEl) statusEl.textContent = saved + webhookNote;
+    await stopAll();
+    showOutputUrl(url);
+    if (statusEl) statusEl.textContent = saved + webhookNote;
+    setStatus('<strong>Stopped.</strong> Video URL is ready.', true);
+  } finally {
+    finishingOutput = false;
+  }
+}
+
+function readJobQuery() {
+  const q = new URLSearchParams(location.search);
+  return {
+    recording: (q.get('recording') || '').trim(),
+    model: (q.get('model') || '').trim(),
+    audio: (q.get('audio') || '').trim(),
+    webhook: (q.get('webhook') || '').trim(),
+    device: (q.get('device') || '').trim(),
+  };
+}
+
+function selectRecordDeviceFromQuery(query) {
+  const sel = $('record-device');
+  if (!sel || !query) return;
+  const needle = query.trim().toLowerCase();
+  const match = [...sel.options].find(
+    (opt) => opt.value.toLowerCase() === needle || opt.textContent.trim().toLowerCase() === needle
+  );
+  if (!match) throw new Error(`Export size not found: ${query}`);
+  sel.value = match.value;
+  applyDevicePreview();
+}
+
+function webhookQueryParams(webhookUrl) {
+  const params = {};
+  if (!webhookUrl) return params;
+  const parsed = new URL(webhookUrl);
+  parsed.searchParams.forEach((value, key) => {
+    params[key] = value;
   });
+  return params;
+}
+
+async function notifyWebhook(videoUrl) {
+  const job = readJobQuery();
+  if (!job.webhook) return;
+  const query = webhookQueryParams(job.webhook);
+  const data = {
+    ...query,
+    videoUrl,
+    model: $('model-select')?.value || job.model,
+    recording: $('raw-select')?.value || job.recording,
+    audio: job.audio,
+    device: getSelectedRecordDevice(),
+    webhookQuery: query,
+  };
+  const res = await fetch('./api/assets/webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: job.webhook, data }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(detail || `Webhook failed (${res.status})`);
+  }
+}
+
+async function selectModelFromQuery(query) {
+  const sel = $('model-select');
+  await populateModelSelect(sel);
+  const needle = query.toLowerCase();
+  const match = [...(sel?.options || [])].find(
+    (opt) => opt.value.toLowerCase() === needle || opt.textContent.trim().toLowerCase() === needle
+  );
+  if (!match) throw new Error(`Model not found: ${query}`);
+  sel.value = match.value;
+  setSelectedModelId(match.value);
+}
+
+async function loadAudioFromUrl(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Audio URL failed (${res.status})`);
+  const blob = await res.blob();
+  const base = decodeURIComponent(url.split('?')[0].split('/').pop() || 'audio');
+  const file = new File([blob], base, { type: blob.type || 'audio/mpeg' });
+  const app = getAppExpressionSensitivities();
+  audioLip.setIntensity(app.audioLipSyncMultiplier);
+  const info = await audioLip.loadFile(file);
+  audioLip.setIntensity(app.audioLipSyncMultiplier);
+  if ($('audio-lip-sync')) $('audio-lip-sync').checked = true;
+  audioLip.enabled = true;
+  const steps = info?.steps ?? 0;
+  const status = $('audio-status');
+  if (status) {
+    status.textContent = steps > 0 ? `${base} — lip-sync ready (${steps} steps)` : `${base} — loaded`;
+  }
+  updateRecordUi();
+}
+
+/** Hold the source frame so the avatar can finish hitching before the MP4 starts. */
+async function settleModelBeforeRecording() {
+  const video = rawPlaybackVideo;
+  if (video && !video.ended) video.pause();
+  const waitMs = 5000;
+  const stepMs = 1000;
+  for (let left = waitMs / stepMs; left > 0; left -= 1) {
+    setStatus(
+      `Model loaded. Recording starts in ${left}s so the model can settle…`,
+      false
+    );
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  if (video && video === rawPlaybackVideo && !video.ended) {
+    try {
+      await video.play();
+    } catch {
+      /* last frame stays; recording still starts */
+    }
+  }
+}
+
+async function applyUrlJob() {
+  const job = readJobQuery();
+  if (!job.recording && !job.model && !job.audio && !job.device) return;
+  if (job.device) selectRecordDeviceFromQuery(job.device);
+  if (job.recording) {
+    const name = sanitizeRawName(job.recording);
+    await refreshRawList(name);
+    if ($('raw-select')?.value !== name) throw new Error(`Recording not found: ${job.recording}`);
+    setRawStatus(`Selected ${name} from the link.`);
+  }
+  if (job.model) await selectModelFromQuery(job.model);
+  if (job.audio) await loadAudioFromUrl(job.audio);
+  if (!(job.recording && job.model && job.audio)) return;
+
+  setStatus('Link loaded. Starting tracking, model, and recording…', false);
+  await startTracking();
+  await loadModelFace();
+  if (modelLoaded && !rawPlaybackVideo?.ended) await settleModelBeforeRecording();
+  if ($('record-with-audio')) $('record-with-audio').checked = true;
+  urlJobRecording = true;
+  await startRecordingWithOptions();
+  if (rawPlaybackVideo?.ended) {
+    await finishRecordedVideo();
+    return;
+  }
+  setStatus('<strong>Recording from link.</strong> The video URL appears when the take ends.', true);
 }
 
 function bindPlacementControls() {
@@ -1362,6 +2478,60 @@ function bindPlacementControls() {
   });
 }
 
+async function refreshPresetDropdown() {
+  const sel = $('preset-select');
+  if (!sel) return;
+  const presets = await listPresets();
+  const last = getLastPresetId();
+  sel.innerHTML = '';
+  if (presets.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'No presets saved yet';
+    opt.disabled = true;
+    sel.appendChild(opt);
+    return;
+  }
+  for (const p of presets) {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = p.name + (p.modelName ? ` · ${p.modelName}` : '');
+    sel.appendChild(opt);
+  }
+  if (last && presets.some((p) => p.id === last)) {
+    sel.value = last;
+  } else if (presets.length) {
+    sel.value = presets[0].id;
+  }
+}
+
+async function getSelectedPreset() {
+  const sel = $('preset-select');
+  const id = sel?.value;
+  if (!id) return null;
+  const presets = await listPresets();
+  return presets.find((p) => p.id === id) || null;
+}
+
+function applyPresetData(preset) {
+  if (!preset) return;
+  if (preset.placement && typeof preset.placement === 'object') {
+    placement = { ...DEFAULT_PLACEMENT, ...preset.placement, version: PLACEMENT_VERSION };
+    syncInputsFromPlacement();
+    applyPlacement();
+  }
+  if (preset.bodyParts && typeof preset.bodyParts === 'object') {
+    bodyParts = { ...DEFAULT_BODY_PARTS, ...preset.bodyParts };
+    syncInputsFromBodyParts();
+    if (modelLoaded) applyBodyPartVisibility();
+  }
+  setLastPresetId(preset.id);
+}
+
+showFaceMeshInput?.addEventListener('change', () => {
+  updateFaceShellVisibility();
+});
+
 showMeshInput?.addEventListener('change', () => {
   setFaceMeshStyle(showMeshInput.checked);
   updateFaceShellVisibility();
@@ -1380,6 +2550,99 @@ $('btn-auto-fit')?.addEventListener('click', () => {
   setHud(
     `Auto-fit (head bone ×2)\nScene scale: ${root.scale.x.toFixed(2)}\nPos: ${placement.posX}, ${placement.posY}, ${placement.posZ}`
   );
+});
+
+$('btn-preset-apply')?.addEventListener('click', async () => {
+  try {
+    const preset = await getSelectedPreset();
+    if (!preset) {
+      setStatus('No preset selected. Save one first.', false);
+      return;
+    }
+    if (preset.modelId && $('model-select')?.value !== preset.modelId) {
+      $('model-select').value = preset.modelId;
+      setSelectedModelId(preset.modelId);
+      if (running && !modelLoaded) {
+        loadModelFace().catch(console.error);
+      } else if (running && modelLoaded) {
+        loadModelFace().catch(console.error);
+      }
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    applyPresetData(preset);
+    setStatus(`Applied preset: <strong>${preset.name}</strong>`, true);
+  } catch (e) {
+    console.error(e);
+    setStatus(`Apply preset failed: ${e.message}`, false);
+  }
+});
+
+$('btn-preset-save')?.addEventListener('click', async () => {
+  try {
+    readPlacementFromInputs();
+    syncBodyPartsFromInputs();
+    const existing = await getSelectedPreset();
+    const defaultName = existing?.name || `Preset ${new Date().toLocaleString().slice(0, 17)}`;
+    const name = prompt('Save preset as:', defaultName);
+    if (!name) return;
+    const modelId = $('model-select')?.value || getSelectedModelId();
+    const modelName = (() => {
+      const sel = $('model-select');
+      const opt = sel?.selectedOptions?.[0];
+      return opt?.text?.split(' (')[0] || '';
+    })();
+    const record = await savePreset({
+      id: existing?.id,
+      name: name.trim(),
+      modelId,
+      modelName,
+      placement: { ...placement },
+      bodyParts: { ...bodyParts },
+    });
+    setLastPresetId(record.id);
+    await refreshPresetDropdown();
+    setStatus(`Saved preset: <strong>${record.name}</strong>`, true);
+  } catch (e) {
+    console.error(e);
+    setStatus(`Save preset failed: ${e.message}`, false);
+  }
+});
+
+$('btn-preset-delete')?.addEventListener('click', async () => {
+  try {
+    const preset = await getSelectedPreset();
+    if (!preset) {
+      setStatus('No preset selected.', false);
+      return;
+    }
+    if (!confirm(`Delete preset "${preset.name}"? This cannot be undone.`)) return;
+    await deletePreset(preset.id);
+    await refreshPresetDropdown();
+    setStatus(`Deleted preset: ${preset.name}`, true);
+  } catch (e) {
+    console.error(e);
+    setStatus(`Delete preset failed: ${e.message}`, false);
+  }
+});
+
+$('btn-preset-rename')?.addEventListener('click', async () => {
+  try {
+    const preset = await getSelectedPreset();
+    if (!preset) {
+      setStatus('No preset selected.', false);
+      return;
+    }
+    const name = prompt('Rename preset:', preset.name);
+    if (!name || name === preset.name) return;
+    await renamePreset(preset.id, name);
+    await refreshPresetDropdown();
+    const sel = $('preset-select');
+    if (sel) sel.value = preset.id;
+    setStatus(`Renamed preset to: <strong>${name}</strong>`, true);
+  } catch (e) {
+    console.error(e);
+    setStatus(`Rename preset failed: ${e.message}`, false);
+  }
 });
 
 window.addEventListener('storage', (e) => {
@@ -1455,7 +2718,7 @@ function bindRawControls() {
   $('btn-raw-delete')?.addEventListener('click', () => {
     const name = $('raw-select')?.value;
     if (!name) return;
-    if (!window.confirm(`Delete recordings/${name}.webm?`)) return;
+    if (!window.confirm(`Delete assets/recordings/${name}.webm?`)) return;
     deleteRawVideo(name)
       .then(() => refreshRawList())
       .then(() => setRawStatus(`Deleted ${name}`))
@@ -1466,7 +2729,20 @@ function bindRawControls() {
   });
 }
 
-bindPlacementControls();
-bindExtendedUi();
-bindRawControls();
-setRecordPanelUnlocked(false);
+function bootstrap() {
+  bindPlacementControls();
+  bindExtendedUi();
+  bindRawControls();
+  refreshPresetDropdown().catch(console.error);
+  setRecordPanelUnlocked(false);
+  applyUrlJob().catch((err) => {
+    console.error(err);
+    setStatus(`Link setup failed: ${err.message}`, false);
+  });
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootstrap);
+} else {
+  bootstrap();
+}
