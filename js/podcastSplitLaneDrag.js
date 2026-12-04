@@ -144,8 +144,10 @@ export class PodcastLanePlacementDrag {
       p.posX += (delta.x * metres) / (HUB_PLACEMENT_UNIT * 2.8);
       p.posY += (delta.y * metres) / HUB_PLACEMENT_UNIT;
     } else {
-      p.posX += delta.x * 18;
-      p.posY += delta.y * 18;
+      // Tracked: placement is in face widths; the rig's local axes may be mirrored by the tracking settings.
+      const { perUnit, signX, signY } = this.lane.trackedDragUnits();
+      p.posX += (delta.x * signX) / perUnit;
+      p.posY += (delta.y * signY) / perUnit;
     }
     this.lane.applySettings();
     this.onChange(p);

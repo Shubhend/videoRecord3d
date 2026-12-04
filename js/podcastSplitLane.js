@@ -27,11 +27,13 @@ import { PodcastLanePlacementDrag } from './podcastSplitLaneDrag.js';
  * (like the manual hub overlay) and scaled by this so they sit well beyond the near plane.
  */
 const FALLBACK_UNIT_SCALE = 100;
+/** Head height in face widths (the face anchor's unit): a head is ~1.5x as tall as the face is wide. */
+const TRACK_HEAD_LOCAL = 1.5;
+/** Nose-tip anchor -> head centre, in face widths (head centre sits above and behind the nose tip). */
+const TRACK_HEAD_OFFSET_Y = 0.2;
+const TRACK_HEAD_OFFSET_Z = -0.5;
 /** Frames the tracked anchor may sit outside the panel before the model falls back to a centred pose. */
 const OFF_VIEW_FRAMES = 45;
-/** Target head size (m) in hub overlay after auto-fit. */
-const HUB_TARGET_HEAD_SIZE = 0.32;
-
 const HEAD_NAME_RE =
   /face|head|eye|teeth|brow|lash|mouth|tongue|ear|pupil|iris|sclera|lip|nose|cheek|facial|tooth|gem|piercing|mask/i;
 const HAIR_NAME_RE = /hair|bang|fringe|eyebrow|eyelash/i;
@@ -145,10 +147,32 @@ export class PodcastLane {
     this._viewPos = new THREE.Vector3();
     this._unitScaleVec = new THREE.Vector3(1, 1, 1);
     this._trackedMatrix = new THREE.Matrix4();
+    /** On-screen face position in overlay metres, added to the placement sliders while following. */
+    this._faceNudge = new THREE.Vector3();
+    this._faceNudgeActive = false;
+    /** True while the rig is the face anchor (left/right, depth and turn), not the centred overlay. */
+    this._onFace = false;
+    this._faceQuatOk = false;
+    this._faceDebug = {
+      detected: false,
+      ndcX: null,
+      ndcY: null,
+      following: false,
+      modelX: null,
+      modelY: null,
+      modelZ: null,
+    };
+    this._suspendRigUpdate = false;
+    this._sliderQuat = new THREE.Quaternion();
     /** True while the model is shown as a centred overlay instead of on the tracked face. */
     this._overlayFallback = false;
     this._wasOffView = false;
     this._fallbackFit = 1;
+    /** Model root position right after attachModelLikeBlender (= -head centre). */
+    this._rootBasePos = new THREE.Vector3();
+    /** Root position that puts the head centre on the pivot at unit scale (base, nudged to the skull centre). */
+    this._rootAnchorPos = new THREE.Vector3();
+    this._trackedFit = 1;
     this._offViewFrames = 0;
     this._rigEuler = new THREE.Euler(0, 0, 0, 'YXZ');
     this.placementDrag = null;
@@ -501,14 +525,17 @@ export class PodcastLane {
   autoFitModel({ resetPlacement = false } = {}) {
     const root = this._modelRoot();
     if (!root) return;
+    this._beginModelFit();
     attachModelLikeBlender(root, { blenderScale: 2, vrm: this.avatar?.vrm });
+    this._captureRootBase();
+    this._measureFallbackFit();
+    this._endModelFit();
     if (resetPlacement) {
       Object.assign(
         this.settings.placement,
         this.hub ? { ...PODCAST_VISIBLE_PLACEMENT } : { ...DEFAULT_PLACEMENT }
       );
     }
-    if (this.hub) this._fitModelToOverlayView();
     this.applySettings();
   }
 
@@ -517,10 +544,7 @@ export class PodcastLane {
     if (resetPlacement) {
       Object.assign(this.settings.placement, { ...PODCAST_VISIBLE_PLACEMENT });
     }
-    if (this.hub) {
-      this._syncOverlayRig();
-      this._fitModelToOverlayView();
-    }
+    if (this.hub) this._syncOverlayRig();
     this.applySettings();
     this.keepModelVisible();
     if (this.renderer && this.scene && this.camera) {
@@ -663,9 +687,11 @@ export class PodcastLane {
       );
     }
     this._initialFitDone = true;
+    this._beginModelFit();
     attachModelLikeBlender(sceneRoot, { blenderScale: 2, vrm: avatar.vrm });
+    this._captureRootBase();
     this._measureFallbackFit();
-    if (this.hub && resetPlacement) this._fitModelToOverlayView();
+    this._endModelFit();
     this._trackingFace = false;
     if (this.hub) this._syncOverlayRig();
     this.applySettings();
@@ -685,27 +711,6 @@ export class PodcastLane {
 
   _modelRoot() {
     return this.avatar?.displayRoot ?? this.avatar?.gltf?.scene ?? null;
-  }
-
-  /**
-   * Keep the face anchor in front of the AR camera so the model is visible and
-   * placement sliders use the same full numbers as face-follow (posY -13, etc.).
-   */
-  _fitModelToOverlayView() {
-    if (!this.hub) return;
-    const root = this._modelRoot();
-    if (!root) return;
-    this.modelPivot.updateWorldMatrix(true, true);
-    const box = new THREE.Box3().setFromObject(root);
-    if (box.isEmpty()) return;
-    const size = box.getSize(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z, 1e-6);
-    if (maxDim < HUB_TARGET_HEAD_SIZE * 0.2 || maxDim > HUB_TARGET_HEAD_SIZE * 2.5) {
-      const mul = HUB_TARGET_HEAD_SIZE / maxDim;
-      root.scale.multiplyScalar(mul);
-      const p = this.settings.placement;
-      p.scaleMul = Math.min(10, Math.max(0.12, (Number(p.scaleMul) || 1) * mul));
-    }
   }
 
   /** Re-evaluate the model's parent pose (tracked face or centred overlay). Kept for older call sites. */
@@ -728,9 +733,25 @@ export class PodcastLane {
     return this._manualMatrix;
   }
 
-  /** True when the placement numbers are in overlay units (manual hub overlay or centred fallback). */
+  /**
+   * Placement numbers are metres in the fixed overlay frame (the one Manual mode uses).
+   * Tracked mode uses that same frame and only adds the face's on-screen position, so zoom and
+   * left/right behave exactly as in Manual mode and the model can't fall out of the panel's units.
+   */
   isOverlayPose() {
-    return !!this.hub || this._overlayFallback;
+    if (!this.hub) return true;
+    return !(this._follow() && this.hub.hasFace());
+  }
+
+  /** World units per placement unit (one face width) while the model rides a tracked face, plus axis signs. */
+  trackedDragUnits() {
+    const t = this.settings.tracking || {};
+    const s = this._rigScale.x;
+    return {
+      perUnit: Number.isFinite(s) && s > 1e-6 ? s : 1,
+      signX: t.invertX ? -1 : 1,
+      signY: t.invertY ? -1 : 1,
+    };
   }
 
   /** World units per metre of overlay placement (the fallback rig is scaled for MindAR's cm-like camera). */
@@ -738,27 +759,87 @@ export class PodcastLane {
     return this.hub ? 1 : FALLBACK_UNIT_SCALE;
   }
 
-  /** Scale that makes the whole model fill most of the panel in overlay mode (measured once per model load). */
+  /**
+   * Fit the model while the tracking rig is unscaled. The rig is ×100 during tracking (MindAR's camera is in
+   * centimetres); fitting against that writes the head offset 100× too big, so the mesh sits far off screen
+   * even though the sliders and the face readout look normal. Manual mode never scales the rig, which is
+   * why the same model shows there.
+   */
+  _beginModelFit() {
+    this._suspendRigUpdate = true;
+    const rig = this.trackRig;
+    if (!rig) return;
+    rig.matrix.identity();
+    rig.matrixWorldNeedsUpdate = true;
+    rig.updateMatrixWorld(true);
+  }
+
+  _endModelFit() {
+    this._suspendRigUpdate = false;
+  }
+
+  /** Remember where attachModelLikeBlender put the model root (= -head centre) before any re-scaling. */
+  _captureRootBase() {
+    const root = this._modelRoot();
+    if (root) this._rootBasePos.copy(root.position);
+    this._rootAnchorPos.copy(this._rootBasePos);
+  }
+
+  /**
+   * Per-model calibration (once per load), so any model lands on a face / in a panel regardless of its units:
+   * - tracked fit: head height = TRACK_HEAD_LOCAL face widths (the face anchor's unit is the face width).
+   * - overlay fit: VRM head fills ~45% of the panel (body hangs below, podcast shot); other models fit whole.
+   * Both keep the head centre on the pivot, so scale and position sliders never lose the model.
+   */
   _measureFallbackFit() {
     const root = this._modelRoot();
     const cam = this.camera;
     this._fallbackFit = 1;
-    if (!root || !cam || this.hub) return;
+    this._trackedFit = 1;
+    this._rootAnchorPos.copy(this._rootBasePos);
+    if (!root || !cam) return;
+    const pivot = this.modelPivot;
+    if (pivot) {
+      pivot.position.set(0, 0, 0);
+      pivot.rotation.set(0, 0, 0);
+    }
     root.updateWorldMatrix(true, true);
     const box = new THREE.Box3().setFromObject(root);
     if (box.isEmpty()) return;
-    const size = box.getSize(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z, 1e-6);
-    // Rig (if any) is scaled when measuring; convert back to metres.
+    const pivotPos = new THREE.Vector3();
+    if (pivot) pivotPos.setFromMatrixPosition(pivot.matrixWorld);
+    // Rig (if any) is scaled when measuring; convert back to model units.
     const rigScale = this.trackRig ? new THREE.Vector3().setFromMatrixScale(this.trackRig.matrixWorld).x || 1 : 1;
-    const modelMax = maxDim / rigScale;
+    const size = box.getSize(new THREE.Vector3());
+    const fullMax = Math.max(size.x, size.y, size.z, 1e-6) / rigScale;
+
+    let headH = 0; // head height at root scale 2
+    if (this.avatar?.vrm?.humanoid) {
+      // Head bone sits at -rootBase.y above the pivot (root scale 2); head height ~ 1.15 x (top - head bone).
+      const topAboveHead = (box.max.y - pivotPos.y) / rigScale + this._rootBasePos.y;
+      if (topAboveHead > 1e-4) {
+        headH = 1.15 * topAboveHead;
+        // Aim at the skull centre, not the neck bone.
+        this._rootAnchorPos.y -= 0.25 * topAboveHead;
+      }
+    } else {
+      const headBox = new THREE.Box3();
+      root.traverse((o) => {
+        if (o.isMesh && meshKind(o) === 'head') headBox.union(new THREE.Box3().setFromObject(o));
+      });
+      if (!headBox.isEmpty()) headH = headBox.getSize(new THREE.Vector3()).y / rigScale;
+    }
+
+    this._trackedFit = Math.min(500, Math.max(0.0005, TRACK_HEAD_LOCAL / (headH || fullMax)));
+
     const halfFov = (cam.fov * Math.PI) / 360;
     const viewH = 2 * HUB_OVERLAY_DEPTH * Math.tan(halfFov);
     const viewW = viewH * (cam.aspect || 1);
-    const target = 0.87 * Math.min(viewH, viewW);
-    this._fallbackFit = Math.min(50, Math.max(0.001, target / modelMax));
+    const headMode = this.avatar?.vrm?.humanoid && headH > 0;
+    const ref = headMode ? headH : fullMax;
+    const frac = headMode ? 0.45 : 0.87;
+    this._fallbackFit = Math.min(500, Math.max(0.0005, (frac * Math.min(viewH, viewW)) / ref));
   }
-
   /** True when the tracked pose (camera space) projects inside (a margin around) this panel, in front of the camera. */
   _trackedPoseInView(pos) {
     const cam = this.camera;
@@ -769,81 +850,83 @@ export class PodcastLane {
     return Number.isFinite(x + y + z) && z > -1 && z < 1 && Math.abs(x) <= 4 && Math.abs(y) <= 4;
   }
 
+  /** Face anchor matrix is usable (no NaNs). Copying it gives left/right, depth and head size together. */
+  _faceMatrixOk(m) {
+    const e = m?.elements;
+    if (!e || e.length < 16) return false;
+    for (let i = 0; i < 16; i++) if (!Number.isFinite(e[i])) return false;
+    return true;
+  }
+
   /**
-   * Parent pose for the model ({@link trackRig}), once per frame.
-   * - Tracked: MindAR's face anchor with this character's direction / gain / smoothing settings.
-   * - Overlay: centred in front of the camera (no face yet, Follow face off, or the tracked pose is off-panel),
-   *   so the model is never lost. A lost face after tracking started holds the last pose.
+   * Once per frame. While a face is tracked the rig copies the face anchor itself, so the head moves
+   * left/right, in depth, and turns with the video face, and grows when the face comes closer.
+   * Otherwise the rig is the fixed overlay (Manual-mode frame) and the model stays visible.
    */
   _updateTrackRig() {
     const rig = this.trackRig;
     const g = this.faceAnchor?.group;
-    if (!rig || !g) return;
+    if (!rig || !g || this._suspendRigUpdate) return;
     rig.visible = true;
-    const t = this.settings.tracking;
-    const wantTracked = !!(this._follow() && this._everTracked && t);
 
-    let trackedOk = false;
-    if (wantTracked) {
-      g.matrix.decompose(this._rigPos, this._rigQuat, this._rigScale);
-      const move = Number(t.moveGain);
-      const rot = Number(t.rotGain);
-      const mg = Number.isFinite(move) ? move : 1;
-      const rg = Number.isFinite(rot) ? rot : 1;
-      const pos = this._rigPos;
-      pos.x *= (t.invertX ? -1 : 1) * mg;
-      pos.y *= (t.invertY ? -1 : 1) * mg;
-
-      const e = this._rigEuler.setFromQuaternion(this._rigQuat, 'YXZ');
-      e.x *= (t.invertPitch ? -1 : 1) * rg;
-      e.y *= (t.invertYaw ? -1 : 1) * rg;
-      e.z *= (t.invertRoll ? -1 : 1) * rg;
-      this._rigQuat.setFromEuler(e);
-
-      const s = Math.min(0.95, Math.max(0, Number(t.smoothing) || 0));
-      this._prevRigPos = this._prevRigPos || new THREE.Vector3();
-      this._prevRigQuat = this._prevRigQuat || new THREE.Quaternion();
-      if (s > 0 && this._rigReady) {
-        // Blend the new target toward the previous output (s = weight of the previous frame).
-        pos.lerp(this._prevRigPos, s);
-        this._rigQuat.slerp(this._prevRigQuat, s);
+    const follow = !!(this._follow() && this._everTracked);
+    let onFace = false;
+    if (follow && this._faceMatrixOk(g.matrix)) {
+      rig.matrix.copy(g.matrix);
+      onFace = true;
+      const cam = this.camera;
+      if (cam) {
+        cam.updateWorldMatrix(true, false);
+        g.matrix.decompose(this._rigPos, this._rigQuat, this._rigScale);
+        const ndc = this._viewPos.copy(this._rigPos).applyMatrix4(cam.matrixWorld).project(cam);
+        this._noteFaceDebug(Number.isFinite(ndc.x + ndc.y), ndc.x, ndc.y);
       }
-      this._prevRigPos.copy(pos);
-      this._prevRigQuat.copy(this._rigQuat);
-      this._rigReady = true;
-      this._trackedMatrix.compose(pos, this._rigQuat, this._rigScale);
-
-      // Safety net: a tracked pose that lands outside the panel (bad detection, wrong crop) must not hide the model.
-      if (this._trackedPoseInView(pos)) {
-        this._offViewFrames = 0;
-        trackedOk = true;
-      } else {
-        this._offViewFrames += 1;
-        trackedOk = this._offViewFrames < OFF_VIEW_FRAMES;
-      }
+    } else if (follow && this._onFace) {
+      // Bad frame: keep the last face pose instead of jumping back to centre.
+      onFace = true;
+      this._noteFaceDebug(false, this._faceDebug.ndcX, this._faceDebug.ndcY);
     } else {
-      this._rigReady = false;
-      this._offViewFrames = 0;
+      rig.matrix.copy(this._overlayRigMatrix());
+      this._noteFaceDebug(false, null, null);
     }
 
-    if (wantTracked && !trackedOk && this._offViewFrames === OFF_VIEW_FRAMES) {
-      console.warn(`[podcast-split] lane ${this.index + 1}: tracked face is outside the panel; showing the model centred`);
-      this.onStatus('Tracked face is outside this panel — showing model centred (check the crop)');
-    }
-    if (wantTracked && trackedOk && this._overlayFallback && this._offViewFrames === 0 && this._wasOffView) {
-      this.onStatus(`Following · ${this.settings.modelName || 'model'}`);
-    }
-    this._wasOffView = wantTracked && !trackedOk;
-
-    const overlay = !(wantTracked && trackedOk);
-    if (overlay !== this._overlayFallback) {
-      this._overlayFallback = overlay;
-      this._applyPlacement();
-    }
-    if (overlay) rig.matrix.copy(this._overlayRigMatrix());
-    else rig.matrix.copy(this._trackedMatrix);
+    this._onFace = onFace;
+    this._faceNudgeActive = onFace;
     rig.matrixWorldNeedsUpdate = true;
     rig.updateMatrixWorld(true);
+    this._applyPlacement();
+  }
+
+  /** Latest face-tracking numbers for the character card (updated every frame). */
+  _noteFaceDebug(detected, ndcX, ndcY) {
+    const d = this._faceDebug;
+    d.detected = !!detected;
+    d.ndcX = Number.isFinite(ndcX) ? ndcX : null;
+    d.ndcY = Number.isFinite(ndcY) ? ndcY : null;
+    d.following = !!this._faceNudgeActive;
+  }
+
+  /**
+   * Text readout: where the video face is, and where the model is placed.
+   * Screen x/y are -1 (left/bottom) to 1 (right/top), 0 = panel centre.
+   */
+  trackingReadout() {
+    const d = this._faceDebug;
+    const p = this.settings.placement || {};
+    const n = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(3) : '—');
+    const screen = d.ndcX == null ? '—  —' : `${n(d.ndcX)}  ${n(d.ndcY)}`;
+    return [
+      `Video face detected: ${d.detected ? 'yes' : 'no'}`,
+      `Video face on screen (x y): ${screen}`,
+      `Model following that face: ${d.detected ? 'yes' : d.following ? 'held last position' : 'centred'}`,
+      `Model position (x y z): ${n(p.posX)}  ${n(p.posY)}  ${n(p.posZ)}`,
+      `Model scale: ${n(p.scaleMul)}`,
+      `Model on screen (x y): ${d.modelX == null ? '—  —' : `${n(d.modelX)}  ${n(d.modelY)}`}${
+        d.modelX != null && (Math.abs(d.modelX) > 1 || Math.abs(d.modelY) > 1 || d.modelZ < -1 || d.modelZ > 1)
+          ? '  — OFF SCREEN'
+          : ''
+      }`,
+    ].join('\n');
   }
 
   applySettings() {
@@ -862,26 +945,72 @@ export class PodcastLane {
     const p = this.settings.placement;
     const deg = Math.PI / 180;
     const followHub = !!(this.hub && this._follow() && this.hub.hasFace());
-    // Overlay = manual hub overlay, or a MindAR lane with no usable tracked pose (centred in front of the camera).
-    const overlay = (this.hub && !followHub) || (!this.hub && this._overlayFallback);
-    if (overlay) {
+    if (!this.hub && this._onFace) {
+      // Head sits on the face anchor. The anchor already carries left/right, depth and turn,
+      // and its scale is the face width, so the head covers the face instead of zooming on its own.
+      this.modelPivot.position.set(0, 0.2, 0);
+      this.modelPivot.rotation.set(0, 0, 0);
+      this.modelPivot.scale.set(1, 1, 1);
+      const root = this._modelRoot();
+      if (root) {
+        const s = 2 * (Number(p.scaleMul) || 1) * (this._trackedFit || 1);
+        root.scale.setScalar(s);
+        root.position.copy(this._rootAnchorPos).multiplyScalar(s);
+      }
+      this._noteModelScreen();
+      return;
+    }
+    if (followHub) {
+      // Legacy shared-tracker path: face-follow units on the anchor.
+      this.modelPivot.position.set(p.posX, p.posY, p.posZ);
+      this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
+    } else {
+      // Manual mode and per-panel tracking share this frame. Sliders move/zoom exactly as in Manual mode;
+      // while a face is tracked its on-screen position and rotation are added on top.
       const u = HUB_PLACEMENT_UNIT;
       this.modelPivot.position.set(
         (Number(p.posX) || 0) * u * 2.8,
         (Number(p.posY) || 0) * u,
         -(HUB_OVERLAY_DEPTH - (Number(p.posZ) || 0) * u * 8)
       );
-      this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
-    } else {
-      this.modelPivot.position.set(p.posX, p.posY, p.posZ);
-      this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
+      if (!this.hub && this._faceNudgeActive) this.modelPivot.position.add(this._faceNudge);
+      // Upright like Manual mode. The tracker's rotation is applied only when followRotation is on and the
+      // quaternion is a real rotation — a bad one flips every face backwards and the model draws as nothing,
+      // which drag and zoom cannot undo because the next frame sets it again.
+      const useRot = !this.hub && this._faceNudgeActive && this.settings.tracking?.followRotation && this._faceQuatOk;
+      if (useRot) {
+        this._sliderQuat.setFromEuler(this._rigEuler.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg, 'YXZ'));
+        this.modelPivot.quaternion.copy(this._rigQuat).multiply(this._sliderQuat);
+      } else {
+        this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
+      }
     }
     this.modelPivot.scale.set(1, 1, 1);
     const root = this._modelRoot();
     if (root) {
-      const fit = !this.hub && this._overlayFallback ? this._fallbackFit : 1;
-      root.scale.setScalar(2 * (p.scaleMul || 1) * fit);
+      // Panel fit (never the tracker's own scale), so zooming the crop or the slider can't shrink the model away.
+      const fit = followHub ? 1 : this._fallbackFit;
+      const s = 2 * (p.scaleMul || 1) * fit;
+      root.scale.setScalar(s);
+      // Keep the head centre exactly on the pivot whatever the scale.
+      if (followHub) root.position.copy(this._rootBasePos);
+      else root.position.copy(this._rootAnchorPos).multiplyScalar(s);
     }
+    this._noteModelScreen();
+  }
+
+  /** Where the model's pivot actually lands on screen, after placement (not the slider numbers). */
+  _noteModelScreen() {
+    const cam = this.camera;
+    const pivot = this.modelPivot;
+    const d = this._faceDebug;
+    if (!cam || !pivot) return;
+    cam.updateWorldMatrix(true, false);
+    pivot.updateWorldMatrix(true, false);
+    const p = this._viewPos.setFromMatrixPosition(pivot.matrixWorld).project(cam);
+    d.modelX = Number.isFinite(p.x) ? p.x : null;
+    d.modelY = Number.isFinite(p.y) ? p.y : null;
+    d.modelZ = Number.isFinite(p.z) ? p.z : null;
   }
 
   _applyBodyParts() {

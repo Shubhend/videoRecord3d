@@ -153,6 +153,8 @@ function safeFileName(name, fallback) {
 function snapshot() {
   return normalizeScene({
     ...scene,
+    // Manual mode is a per-session switch: never reopen a saved scene with face tracking silently off.
+    manualMode: false,
     lines: lines.map((l) => ({ id: l.id, lane: l.lane, text: l.text })),
   });
 }
@@ -366,8 +368,9 @@ function buildLaneCard(i) {
     <details open>
       <summary>Model position and body</summary>
       <div style="margin-top:6px">
-        ${checkRow('Follow face (model moves with the head)', 'followFace')}
-        <p class="hint">Drag the model on the video panel to move it. Wheel = scale · Alt+wheel = depth · Right-drag = rotate. Same numbers as <a href="face-follow.html" style="color:#6eb5ff">Face follow</a> (try Pos Y ≈ -13).</p>
+        ${checkRow('Follow face (model covers the video face)', 'followFace')}
+        <p class="hint">On: the head follows the video face left, right and in depth, turns with it, and stays the size of that face. Scale is the only size control. Off: place the model by hand (drag, wheel).</p>
+        <pre data-f="track" style="white-space:pre-wrap;margin:6px 0;font-size:11px;line-height:1.45;color:#c5d4e8">No tracking data yet. Press Start tracking.</pre>
         ${numRow('Pos X', 'placement.posX', -20, 20, 0.001)}
         ${numRow('Pos Y', 'placement.posY', -20, 20, 0.001)}
         ${numRow('Pos Z', 'placement.posZ', -20, 20, 0.001)}
@@ -386,25 +389,6 @@ function buildLaneCard(i) {
           <button type="button" class="secondary" data-act="snap-visible">Center on screen</button>
           <button type="button" class="secondary" data-act="reset-placement">Reset position</button>
         </div>
-      </div>
-    </details>
-
-    <details open>
-      <summary>Tracking direction and sensitivity</summary>
-      <div style="margin-top:6px">
-        <p class="hint">If the model moves the opposite way to your head, press <b>Flip left / right</b> (or tick the boxes below). Works live while tracking.</p>
-        <div class="btn-row">
-          <button type="button" class="secondary" data-act="tracking-flip-x">Flip left / right</button>
-          <button type="button" class="secondary" data-act="tracking-reset">Reset tracking</button>
-        </div>
-        ${checkRow('Invert move left / right', 'tracking.invertX')}
-        ${checkRow('Invert move up / down', 'tracking.invertY')}
-        ${checkRow('Invert head turn (yaw)', 'tracking.invertYaw')}
-        ${checkRow('Invert head nod (pitch)', 'tracking.invertPitch')}
-        ${checkRow('Invert head tilt (roll)', 'tracking.invertRoll')}
-        ${numRow('Move sensitivity', 'tracking.moveGain', 0, 4, 0.05)}
-        ${numRow('Rotation sensitivity', 'tracking.rotGain', 0, 3, 0.05)}
-        ${numRow('Smoothing (0 = raw)', 'tracking.smoothing', 0, 0.95, 0.05)}
       </div>
     </details>
 
@@ -1488,6 +1472,8 @@ async function presetLoad(i, card) {
   const cur = scene.lanes[i];
   Object.keys(cur).forEach((k) => delete cur[k]);
   Object.assign(cur, next);
+  // A character preset is about the character, not the pose it was saved in: follow the face again (unless Manual mode).
+  if (!scene.manualMode) cur.followFace = true;
   refBlobs[i] = preset.refBlob;
   syncCard(card, i);
   onLabelChanged(i);
@@ -1843,6 +1829,16 @@ async function init() {
     ro.observe(stageWrap);
   }
   window.addEventListener('resize', () => syncPreviewLayout());
+  // Live face position + model position, so a character that slips off screen can be seen in numbers.
+  setInterval(() => {
+    for (const v of laneViews) {
+      const el = v.cardEl?.querySelector('[data-f="track"]');
+      if (!el) continue;
+      el.textContent = v.lane.running
+        ? v.lane.trackingReadout()
+        : 'Not running. Press Start tracking.';
+    }
+  }, 250);
 }
 
 init().catch((err) => {

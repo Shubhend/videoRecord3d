@@ -67,8 +67,13 @@ export const DEFAULT_TRACKING = Object.freeze({
   invertRoll: false,
   /** Multiplies sideways / vertical movement (1 = same as face-follow). */
   moveGain: 1,
-  /** Multiplies head rotation (1 = same as face-follow). */
+  /** Multiplies head rotation (1 = same as face-follow). Only used when {@link followRotation} is on. */
   rotGain: 1,
+  /**
+   * Off: the model stays upright (Manual-mode orientation) and only slides to the face.
+   * The tracker's own rotation can flip the model out of sight, so this stays off until turned on.
+   */
+  followRotation: false,
   /** 0 = raw tracking; higher = smoother but laggier. */
   smoothing: 0,
 });
@@ -149,6 +154,7 @@ export function normalizeTracking(raw) {
     invertRoll: bool(raw?.invertRoll, d.invertRoll),
     moveGain: num(raw?.moveGain, d.moveGain, 0, 4),
     rotGain: num(raw?.rotGain, d.rotGain, 0, 3),
+    followRotation: bool(raw?.followRotation, d.followRotation),
     smoothing: num(raw?.smoothing, d.smoothing, 0, 0.95),
   };
 }
