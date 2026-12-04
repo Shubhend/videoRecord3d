@@ -7,10 +7,32 @@ import {
   downloadFaceVideo,
 } from './faceFollowMp4Export.js';
 import { deviceSize, paintEditOverlays } from './podcastSplitEditCatalog.js';
+import { cropSourceRect } from './podcastSplitLayout.js';
 
 const DEFAULT_EXPORT_WIDTH = 1280;
 const BITRATE_MP4 = { video: 6_000_000, audio: 192_000 };
 const BITRATE_WEBM_HQ = { video: 14_000_000, audio: 256_000 };
+
+/** Fit or cover `src` inside `box`, centered. */
+function placedRect(srcW, srcH, box, mode) {
+  const sw = Math.max(1, srcW);
+  const sh = Math.max(1, srcH);
+  const scale = mode === 'cover' ? Math.max(box.w / sw, box.h / sh) : Math.min(box.w / sw, box.h / sh);
+  const w = sw * scale;
+  const h = sh * scale;
+  return { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h };
+}
+
+function videoSample(lane) {
+  const video = lane?.sourceVideo;
+  if (!video?.videoWidth || !video.videoHeight) return null;
+  const rect = lane.displayRect ?? lane.rect;
+  const sample = rect ? cropSourceRect(rect, video.videoWidth, video.videoHeight) : {
+    sx: 0, sy: 0, sw: video.videoWidth, sh: video.videoHeight,
+  };
+  if (!(sample.sw > 2) || !(sample.sh > 2)) return null;
+  return { video, ...sample };
+}
 
 export class PodcastStageRecorder {
   /**
@@ -140,23 +162,51 @@ export class PodcastStageRecorder {
       const lane = laneViews[laneIndex].lane;
       const bg = lane.bgPreview;
       const gl = lane.renderer?.domElement;
+      const box = { x, y, w: cellW, h: cellH };
+      const sample = videoSample(lane);
+      const portrait = exportH > exportW && sample;
       ctx.fillStyle = '#000';
       ctx.fillRect(x, y, cellW, cellH);
       const flipVideo = typeof lane.selfieMirror === 'function' ? lane.selfieMirror() : !lane._mirrorFlip;
-      if (bg?.width > 0) {
+      const dest = portrait ? placedRect(sample.sw, sample.sh, box, 'contain') : box;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, cellW, cellH);
+      ctx.clip();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      const paintLayer = (source, sx, sy, sw, sh, flip) => {
         ctx.save();
+        if (flip) {
+          ctx.translate(dest.x + dest.w, dest.y);
+          ctx.scale(-1, 1);
+          ctx.translate(-dest.x, -dest.y);
+        }
+        ctx.drawImage(source, sx, sy, sw, sh, dest.x, dest.y, dest.w, dest.h);
+        ctx.restore();
+      };
+      if (portrait) {
+        const cover = placedRect(sample.sw, sample.sh, box, 'cover');
+        ctx.save();
+        ctx.filter = 'blur(42px)';
         if (flipVideo) {
           ctx.translate(x + cellW, y);
           ctx.scale(-1, 1);
           ctx.translate(-x, -y);
         }
-        ctx.drawImage(bg, 0, 0, bg.width, bg.height, x, y, cellW, cellH);
+        ctx.drawImage(sample.video, sample.sx, sample.sy, sample.sw, sample.sh, cover.x - 48, cover.y - 48, cover.w + 96, cover.h + 96);
         ctx.restore();
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+        ctx.fillRect(x, y, cellW, cellH);
+        paintLayer(sample.video, sample.sx, sample.sy, sample.sw, sample.sh, flipVideo);
+      } else if (bg?.width > 0) {
+        paintLayer(bg, 0, 0, bg.width, bg.height, flipVideo);
       }
       if (gl?.width > 0) {
         if (lane.renderer && lane.scene && lane.camera) lane.renderer.render(lane.scene, lane.camera);
-        ctx.drawImage(gl, 0, 0, gl.width, gl.height, x, y, cellW, cellH);
+        paintLayer(gl, 0, 0, gl.width, gl.height, false);
       }
+      ctx.restore();
     });
     ctx.restore();
     if (cue) paintEditOverlays(ctx, exportW, exportH, cue, shot?.image, elapsed, 'front');
@@ -183,7 +233,9 @@ export class PodcastStageRecorder {
     const preferWebm = this.format === 'webm';
     const mimeType = pickRecordMime(hasAudio, { preferWebm });
     const br = preferWebm ? BITRATE_WEBM_HQ : BITRATE_MP4;
-    const opts = { videoBitsPerSecond: br.video };
+    const pixels = Math.max(1, this.canvas.width * this.canvas.height);
+    const videoBits = Math.round(Math.min(18_000_000, Math.max(br.video, pixels * 8)));
+    const opts = { videoBitsPerSecond: videoBits };
     if (hasAudio) opts.audioBitsPerSecond = br.audio;
     if (mimeType) opts.mimeType = mimeType;
 

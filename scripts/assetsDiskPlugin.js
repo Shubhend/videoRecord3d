@@ -506,6 +506,17 @@ function lyricKeyword(text) {
   return '';
 }
 
+function lineHasPicture(text) {
+  return /\b(city|street|road|rain|fire|ocean|sea|beach|mountain|car|train|bus|coffee|moon|sun|sunset|crowd|stage|forest|snow|house|home|room|sky|river|church|school|plane|phone|flower|dog|cat|window|desert|island|concert|restaurant|kitchen|office|park|bridge|castle|ship|boat|storm|cloud|garden|hospital|market|airport|night|store|shop|bar|cafe|tree|lake|tower|stadium|guitar|book|camera)\b/i.test(String(text || ''));
+}
+
+function clearPhoto(cue) {
+  cue.overlay.kind = 'none';
+  cue.overlay.query = '';
+  cue.overlay.imageUrl = '';
+  cue.overlay.credit = '';
+}
+
 function isFillerLine(text) {
   const t = String(text || '').trim().toLowerCase();
   return t.length < 8 || /^(hi|hey|hello|welcome|yeah|yes|no|okay|ok|thanks|thank you|right|sure|wow|hmm+)[.!?\s]*$/.test(t);
@@ -558,8 +569,9 @@ async function editPlan(req, res) {
   const useCamera = opt.camera !== false;
   const prompt = [
     'Return JSON {"cues":[...]} only. One cue per line, same order. Copy each lineId.',
-    'This is a podcast. The picture should follow the words the way a human editor would: cut to the person who is speaking, grade the mood, and show a photo when the line paints one.',
-    'Do not leave the whole video on the split with no effects and no photos. That is a failed edit.',
+    'This is a podcast. The host stays fully visible. A photo is a small accent, never a wallpaper.',
+    'Most lines have no photo. A photo only when the line names a real place, object, or weather a camera can shoot. Feelings, opinions, and greetings get no photo.',
+    'At most one photo every three lines. Never two photos in a row.',
     `device: ${device}. Speakers are lane 0 to ${laneCount - 1}. Each line has "lane", the speaker index.`,
     useCamera
       ? 'camera is that line\'s lane number, so the speaker fills the frame. Use -1 only when the line talks to everyone at once.'
@@ -568,15 +580,14 @@ async function editPlan(req, res) {
       ? 'caption is the spoken line, cleaned, under 90 characters. captionPos is bottom-center.'
       : 'caption must be "" on every line.',
     useVideoEffects
-      ? `effect is one of: ${EFFECTS.join(', ')}. Match this line. none only for a flat greeting (hello, okay, thanks). warm = sun, fire, love. cool = night, rain, cold. dim = sad or quiet. flash = one sudden hit. zoom = one important phrase. vignette = a secret or close moment. grain = a memory. Do not repeat one effect three times in a row. Never flash and zoom on the same line.`
+      ? `effect is one of: ${EFFECTS.join(', ')}. none is the normal choice. Add one only when the mood is obvious. warm = sun, fire, love. cool = night, rain, cold. dim = sad or quiet. flash = one sudden hit. zoom = one important phrase. vignette = a close moment. grain = a memory. Do not repeat one effect three times in a row.`
       : 'effect must be "none". overlay.kind must not be "effect".',
     useAssets
-      ? 'overlay.kind is "image" on every line that is not a short greeting. overlay.query is 2-4 Pexels words: a real photograph taken from the lyric. If the line is a feeling, name the picture that feeling looks like. Good: "empty train platform", "coffee shop rain", "concert crowd lights". Bad: pasting the whole sentence. overlay.position is "background".'
+      ? `overlay.kind is "image" only for a concrete picture, otherwise "none" and query "". overlay.query is 2-4 Pexels words for that picture, not the whole sentence. overlay.position must be one of: ${['pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'top-banner', 'bottom-banner'].filter((id) => positions.includes(id)).join(', ') || 'pip'}. Never use background, full, or a half-frame. Vary the position. The face must stay clear.`
       : 'overlay.kind must not be "image". overlay.query must be "".',
-    `overlay.position must be one of: ${positions.join(', ')}.`,
     `captionPos must be one of: ${CAPTION_POSITIONS.join(', ')}.`,
     `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}. overlay.effect is "none" unless kind is "effect".`,
-    'Example. lane 0 "The city was on fire that night" -> camera 0, effect warm, kind image, query "city fire night". lane 1 "Yeah." -> camera 1, effect none, kind none, query "".',
+    'Example. "The city was on fire" -> kind image, query "city fire night", position pip. "I think you are right" -> kind none, query "". "Yeah." -> kind none.',
     JSON.stringify(lines.map((line, i) => ({
       lineId: line.lineId,
       lane: Number.isFinite(Number(line.lane)) ? Number(line.lane) : i % laneCount,
@@ -597,7 +608,7 @@ async function editPlan(req, res) {
         reasoning_effort: model.startsWith('openai/gpt-oss') ? 'low' : undefined,
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: 'You cut podcast videos. Follow the lyric: speaker camera, one mood effect, and a short Pexels photo search. Do not return an empty plan. Reply with JSON only.' },
+          { role: 'system', content: 'You cut podcast videos. Keep the host visible. Most lines have no photo. A photo is a small corner or banner, only when the line names a real picture. Reply with JSON only.' },
           { role: 'user', content: prompt },
         ],
       }),
@@ -658,16 +669,36 @@ async function editPlan(req, res) {
       if (mood) cue.effect = mood;
     }
     if (!useAssets) {
-      if (cue.overlay.kind === 'image') cue.overlay.kind = 'none';
-      cue.overlay.query = '';
-      cue.overlay.imageUrl = '';
-    } else if (!isFillerLine(line.text)) {
-      if (!cue.overlay.query) cue.overlay.query = lyricKeyword(line.text);
-      if (cue.overlay.query) cue.overlay.kind = 'image';
+      if (cue.overlay.kind === 'image') clearPhoto(cue);
+    } else if (cue.overlay.kind === 'image' && (!lineHasPicture(line.text) || isFillerLine(line.text))) {
+      clearPhoto(cue);
+    } else if (useAssets && cue.overlay.kind !== 'image' && lineHasPicture(line.text) && !isFillerLine(line.text)) {
+      const query = lyricKeyword(line.text);
+      if (query) {
+        cue.overlay.kind = 'image';
+        cue.overlay.query = query;
+      }
     }
     if (cue.overlay.kind !== 'image') cue.overlay.query = '';
-    if (!cue.overlay.position || cue.overlay.position === 'full') cue.overlay.position = 'background';
     return cue;
+  });
+  const big = new Set(['background', 'full', 'top-half', 'bottom-half', 'left-half', 'right-half']);
+  const accents = ['pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'corner-tr', 'top-banner', 'bottom-banner', 'corner-tl']
+    .filter((id) => positions.includes(id));
+  const slots = accents.length ? accents : positions.filter((id) => !big.has(id));
+  let lastPhoto = -99;
+  let slot = 0;
+  cues.forEach((cue, i) => {
+    if (cue.overlay.kind !== 'image') return;
+    if (i - lastPhoto < 3) {
+      clearPhoto(cue);
+      return;
+    }
+    if (!cue.overlay.position || big.has(cue.overlay.position)) {
+      cue.overlay.position = slots[slot % Math.max(1, slots.length)] || 'pip';
+    }
+    slot += 1;
+    lastPhoto = i;
   });
   if (useCamera && cues.every((cue) => cue.camera < 0)) {
     cues.forEach((cue, i) => {
