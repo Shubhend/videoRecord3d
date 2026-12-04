@@ -488,6 +488,51 @@ function editKeys() {
   };
 }
 
+const PHOTO_STOP = new Set([
+  'the', 'a', 'an', 'and', 'or', 'but', 'to', 'of', 'in', 'on', 'for', 'with', 'that', 'this', 'it',
+  'is', 'are', 'was', 'were', 'be', 'been', 'i', 'you', 'we', 'they', 'he', 'she', 'my', 'your', 'me',
+  'so', 'just', 'like', 'yeah', 'okay', 'ok', 'uh', 'um', 'hey', 'hi', 'hello', 'not', 'have', 'had',
+  'what', 'when', 'where', 'who', 'why', 'how', 'its', 'im', 'dont', 'did', 'do', 'can', 'will',
+]);
+
+function lyricKeyword(text) {
+  const words = String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((word) => word.length > 2 && !PHOTO_STOP.has(word));
+  if (words.length >= 2) return words.slice(0, 3).join(' ');
+  if (words.length === 1) return `${words[0]} scene`;
+  return '';
+}
+
+function isFillerLine(text) {
+  const t = String(text || '').trim().toLowerCase();
+  return t.length < 8 || /^(hi|hey|hello|welcome|yeah|yes|no|okay|ok|thanks|thank you|right|sure|wow|hmm+)[.!?\s]*$/.test(t);
+}
+
+function moodEffect(text) {
+  const t = String(text || '').toLowerCase();
+  if (/fire|sun|gold|warm|love|heart|burn|kiss/.test(t)) return 'warm';
+  if (/night|cold|rain|blue|moon|winter|storm|ocean/.test(t)) return 'cool';
+  if (/sad|quiet|cry|miss|dark|sorry|alone|gone/.test(t)) return 'dim';
+  if (/wait|look|shock|sudden|bang|scream|no!|what\?/.test(t)) return 'flash';
+  if (/remember|memory|old|film|past|used to|yesterday/.test(t)) return 'grain';
+  if (/secret|whisper|close|listen|promise|softly/.test(t)) return 'vignette';
+  if (/now|this is|important|need you|listen to me|look at me/.test(t)) return 'zoom';
+  return '';
+}
+
+function readModelText(message) {
+  const chunks = [];
+  const content = message?.content;
+  if (typeof content === 'string') chunks.push(content);
+  else if (Array.isArray(content)) chunks.push(content.map((part) => part?.text || part?.content || '').join(''));
+  if (typeof message?.reasoning === 'string') chunks.push(message.reasoning);
+  const withCues = chunks.find((text) => text.includes('"cues"'));
+  return withCues || chunks.find((text) => text.includes('{')) || '';
+}
+
 async function editPlan(req, res) {
   const { groq } = editKeys();
   if (!groq) {
@@ -512,35 +557,34 @@ async function editPlan(req, res) {
   const useVideoEffects = opt.videoEffects !== false;
   const useCamera = opt.camera !== false;
   const prompt = [
-    'Return JSON {"cues":[...]} with one cue per line, same order as the lines. No markdown.',
-    'This is a podcast. The hosts stay on camera. Editing must feel natural: most lines are clean.',
-    'A clean cue is camera -1, effect "none", overlay.kind "none", overlay.query "".',
-    'Use an effect or a photo only when the words themselves need it. Never decorate every line.',
-    'At most one video effect every four lines. Never two photos in a row. Never flash and zoom together.',
-    `device: ${device}. laneCount: ${laneCount}.`,
+    'Return JSON {"cues":[...]} only. One cue per line, same order. Copy each lineId.',
+    'This is a podcast. The picture should follow the words the way a human editor would: cut to the person who is speaking, grade the mood, and show a photo when the line paints one.',
+    'Do not leave the whole video on the split with no effects and no photos. That is a failed edit.',
+    `device: ${device}. Speakers are lane 0 to ${laneCount - 1}. Each line has "lane", the speaker index.`,
     useCamera
-      ? 'camera is -1 to keep the split. Use a character index only when that one person owns the line.'
+      ? 'camera is that line\'s lane number, so the speaker fills the frame. Use -1 only when the line talks to everyone at once.'
       : 'camera must be -1 on every line.',
     useCaptions
-      ? 'caption is the spoken line, cleaned, under 90 characters. captionPos is bottom-center unless the line is a title.'
+      ? 'caption is the spoken line, cleaned, under 90 characters. captionPos is bottom-center.'
       : 'caption must be "" on every line.',
     useVideoEffects
-      ? `effect must be one of: ${EFFECTS.join(', ')}. Default is none. warm = sun, fire, gold. cool = night, rain, cold. dim = quiet or sad. flash = one sudden hit. zoom = one short emphasis. vignette = intimate. grain = memory or old film. Ordinary talk stays none.`
-      : 'effect must be "none" on every line. overlay.kind must not be "effect".',
+      ? `effect is one of: ${EFFECTS.join(', ')}. Match this line. none only for a flat greeting (hello, okay, thanks). warm = sun, fire, love. cool = night, rain, cold. dim = sad or quiet. flash = one sudden hit. zoom = one important phrase. vignette = a secret or close moment. grain = a memory. Do not repeat one effect three times in a row. Never flash and zoom on the same line.`
+      : 'effect must be "none". overlay.kind must not be "effect".',
     useAssets
-      ? 'overlay.kind is "image" only when the line names a concrete thing a camera can photograph (place, object, weather, crowd). Otherwise "none". overlay.query is 2-4 Pexels search words, concrete nouns, not the whole lyric and not a feeling. Good: "rainy city street". Bad: "I miss you". Leave query "" when kind is none.'
+      ? 'overlay.kind is "image" on every line that is not a short greeting. overlay.query is 2-4 Pexels words: a real photograph taken from the lyric. If the line is a feeling, name the picture that feeling looks like. Good: "empty train platform", "coffee shop rain", "concert crowd lights". Bad: pasting the whole sentence. overlay.position is "background".'
       : 'overlay.kind must not be "image". overlay.query must be "".',
-    `overlay.position must be one of: ${positions.join(', ')}. A photo sits on background. Use corner or pip only for a small reference.`,
+    `overlay.position must be one of: ${positions.join(', ')}.`,
     `captionPos must be one of: ${CAPTION_POSITIONS.join(', ')}.`,
-    `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}. Prefer none. overlay.effect stays none unless kind is effect.`,
-    'Example. "Welcome back" -> clean. "The city was on fire that night" -> effect warm, kind image, query "city fire night". "So what did you eat" -> clean. "Wait, look" -> effect flash, kind none.',
-    JSON.stringify(lines.map((line) => ({
+    `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}. overlay.effect is "none" unless kind is "effect".`,
+    'Example. lane 0 "The city was on fire that night" -> camera 0, effect warm, kind image, query "city fire night". lane 1 "Yeah." -> camera 1, effect none, kind none, query "".',
+    JSON.stringify(lines.map((line, i) => ({
       lineId: line.lineId,
+      lane: Number.isFinite(Number(line.lane)) ? Number(line.lane) : i % laneCount,
       character: line.character,
       text: line.text,
     }))),
   ].join('\n');
-  const models = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b'];
+  const models = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
   let data = {};
   let lastError = 'Groq failed';
   for (const model of models) {
@@ -549,10 +593,11 @@ async function editPlan(req, res) {
       headers: { Authorization: `Bearer ${groq}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model,
-        temperature: 0.2,
+        temperature: 0.4,
+        reasoning_effort: model.startsWith('openai/gpt-oss') ? 'low' : undefined,
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: 'You are a restrained podcast editor. Most lines stay clean. Add a photo or an effect only when the lyric names a picture or a real mood shift. Reply with JSON only.' },
+          { role: 'system', content: 'You cut podcast videos. Follow the lyric: speaker camera, one mood effect, and a short Pexels photo search. Do not return an empty plan. Reply with JSON only.' },
           { role: 'user', content: prompt },
         ],
       }),
@@ -566,7 +611,7 @@ async function editPlan(req, res) {
       return;
     }
   }
-  const content = data?.choices?.[0]?.message?.content || '';
+  const content = readModelText(data?.choices?.[0]?.message);
   let parsed = {};
   try {
     const start = content.indexOf('{');
@@ -577,32 +622,59 @@ async function editPlan(req, res) {
     return;
   }
   const rawCues = Array.isArray(parsed.cues) ? parsed.cues : [];
+  const byId = new Map(rawCues.filter((cue) => cue?.lineId).map((cue) => [String(cue.lineId), cue]));
+  const kindAlias = { photo: 'image', asset: 'image', pexels: 'image', picture: 'image', stock: 'image' };
   const cues = lines.map((line, i) => {
-    const raw = rawCues[i] || {};
-    const query = raw?.overlay?.query || raw?.keyword || '';
+    const raw = byId.get(String(line.lineId)) || rawCues[i] || {};
+    const lane = Number.isFinite(Number(line.lane)) ? Number(line.lane) : i % laneCount;
+    let camera = raw.camera;
+    if (typeof camera === 'string' && /split|both|all|keep/i.test(camera)) camera = -1;
+    const kindRaw = String(raw?.overlay?.kind || raw?.kind || '').trim().toLowerCase();
+    const query = String(raw?.overlay?.query || raw?.keyword || raw?.query || '').trim();
     const cue = sanitizeCue(
       {
         ...raw,
         lineId: line.lineId,
+        camera,
         caption: useCaptions ? (raw?.caption || line.text) : '',
-        overlay: { ...(raw.overlay || {}), query },
+        effect: String(raw?.effect || '').toLowerCase(),
+        overlay: {
+          ...(raw.overlay || {}),
+          kind: kindAlias[kindRaw] || kindRaw,
+          query,
+        },
       },
       device,
       laneCount
     );
     if (!useCaptions) cue.caption = '';
     if (!useCamera) cue.camera = -1;
+    else if (cue.camera < 0) cue.camera = Math.min(lane, laneCount - 1);
     if (!useVideoEffects) {
       cue.effect = 'none';
       if (cue.overlay.kind === 'effect') cue.overlay.kind = 'none';
+    } else if (cue.effect === 'none') {
+      const mood = moodEffect(line.text);
+      if (mood) cue.effect = mood;
     }
-    if (!useAssets && cue.overlay.kind === 'image') {
-      cue.overlay.kind = 'none';
+    if (!useAssets) {
+      if (cue.overlay.kind === 'image') cue.overlay.kind = 'none';
+      cue.overlay.query = '';
       cue.overlay.imageUrl = '';
+    } else if (!isFillerLine(line.text)) {
+      if (!cue.overlay.query) cue.overlay.query = lyricKeyword(line.text);
+      if (cue.overlay.query) cue.overlay.kind = 'image';
     }
     if (cue.overlay.kind !== 'image') cue.overlay.query = '';
+    if (!cue.overlay.position || cue.overlay.position === 'full') cue.overlay.position = 'background';
     return cue;
   });
+  if (useCamera && cues.every((cue) => cue.camera < 0)) {
+    cues.forEach((cue, i) => {
+      const lane = Number.isFinite(Number(lines[i]?.lane)) ? Number(lines[i].lane) : i % laneCount;
+      cue.camera = Math.min(Math.max(0, lane), laneCount - 1);
+    });
+  }
   sendJson(res, 200, { cues });
 }
 
@@ -620,15 +692,24 @@ async function editAssets(url, res) {
   const orientation = ['landscape', 'portrait', 'square'].includes(url.searchParams.get('orientation') || '')
     ? url.searchParams.get('orientation')
     : '';
-  const qs = new URLSearchParams({ query, per_page: '8' });
-  if (orientation) qs.set('orientation', orientation);
-  const resp = await fetch(`https://api.pexels.com/v1/search?${qs}`, { headers: { Authorization: pexels } });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    sendJson(res, 502, { error: data?.error || `Pexels failed (${resp.status})` });
+  const load = async (orient) => {
+    const qs = new URLSearchParams({ query, per_page: '8' });
+    if (orient) qs.set('orientation', orient);
+    const resp = await fetch(`https://api.pexels.com/v1/search?${qs}`, { headers: { Authorization: pexels } });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const message = data?.error || data?.message || `Pexels failed (${resp.status})`;
+      return { error: typeof message === 'string' ? message : `Pexels failed (${resp.status})`, photos: [] };
+    }
+    return { photos: Array.isArray(data?.photos) ? data.photos : [], error: '' };
+  };
+  let found = await load(orientation);
+  if (found.error) {
+    sendJson(res, 502, { error: found.error });
     return;
   }
-  const photos = Array.isArray(data?.photos) ? data.photos : [];
+  if (!found.photos.length && orientation) found = await load('');
+  const photos = found.photos;
   const words = query.toLowerCase().split(/\s+/).filter((word) => word.length > 2);
   let photo = photos[0] || null;
   let best = -1;

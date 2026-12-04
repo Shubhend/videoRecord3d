@@ -1651,25 +1651,34 @@ async function runEditPlan() {
       device: scene.edit.device,
       laneCount: scene.count,
       options: editFlags(),
-      lines: lines.map((line) => ({ lineId: line.id, character: laneLabel(line.lane), text: line.text })),
+      lines: lines.map((line) => ({
+        lineId: line.id,
+        lane: line.lane,
+        character: laneLabel(line.lane),
+        text: line.text,
+      })),
     }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Edit plan failed');
   scene.edit.cues = (data.cues || []).map((cue) => sanitizeCue(cue, scene.edit.device, scene.count));
+  let photos = 0;
+  let photoError = '';
   for (let i = 0; i < scene.edit.cues.length; i++) {
     const cue = scene.edit.cues[i];
     if (cue.overlay.kind === 'image' && cue.overlay.query) {
       try {
         await pickEditAsset(i);
+        photos += 1;
       } catch (err) {
-        console.warn(err);
+        photoError = err?.message || String(err);
       }
     }
   }
   scheduleAutosave();
   renderEditGrid();
-  setStatus('Edit ready:', 'Most lines stay clean. Change a block on the timeline, then export.', 'ok');
+  if (photoError && !photos) setStatus('Photos failed:', photoError, 'err');
+  else setStatus('Edit ready:', `${photos} photo${photos === 1 ? '' : 's'} from the lyrics. Adjust the timeline, then export.`, photos ? 'ok' : 'warn');
 }
 
 function bindEditMode() {
