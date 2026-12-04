@@ -506,15 +506,34 @@ async function editPlan(req, res) {
   const laneCount = Math.max(1, Math.min(4, Number(body.laneCount) || 1));
   const positions = overlaysForDevice(device);
   const lines = Array.isArray(body.lines) ? body.lines : [];
+  const opt = body.options && typeof body.options === 'object' ? body.options : {};
+  const useCaptions = opt.captions !== false;
+  const useAssets = opt.assets !== false;
+  const useVideoEffects = opt.videoEffects !== false;
+  const useCamera = opt.camera !== false;
   const prompt = [
-    'Return JSON {"cues":[...]} with one cue per line, same order.',
-    `device: ${device}. laneCount: ${laneCount}. camera is -1 for the split, or a character index.`,
-    `effect and overlay.effect must be one of: ${EFFECTS.join(', ')}.`,
+    'Return JSON {"cues":[...]} with one cue per line, same order as the lines. No markdown.',
+    'This is a podcast. The hosts stay on camera. Editing must feel natural: most lines are clean.',
+    'A clean cue is camera -1, effect "none", overlay.kind "none", overlay.query "".',
+    'Use an effect or a photo only when the words themselves need it. Never decorate every line.',
+    'At most one video effect every four lines. Never two photos in a row. Never flash and zoom together.',
+    `device: ${device}. laneCount: ${laneCount}.`,
+    useCamera
+      ? 'camera is -1 to keep the split. Use a character index only when that one person owns the line.'
+      : 'camera must be -1 on every line.',
+    useCaptions
+      ? 'caption is the spoken line, cleaned, under 90 characters. captionPos is bottom-center unless the line is a title.'
+      : 'caption must be "" on every line.',
+    useVideoEffects
+      ? `effect must be one of: ${EFFECTS.join(', ')}. Default is none. warm = sun, fire, gold. cool = night, rain, cold. dim = quiet or sad. flash = one sudden hit. zoom = one short emphasis. vignette = intimate. grain = memory or old film. Ordinary talk stays none.`
+      : 'effect must be "none" on every line. overlay.kind must not be "effect".',
+    useAssets
+      ? 'overlay.kind is "image" only when the line names a concrete thing a camera can photograph (place, object, weather, crowd). Otherwise "none". overlay.query is 2-4 Pexels search words, concrete nouns, not the whole lyric and not a feeling. Good: "rainy city street". Bad: "I miss you". Leave query "" when kind is none.'
+      : 'overlay.kind must not be "image". overlay.query must be "".',
+    `overlay.position must be one of: ${positions.join(', ')}. A photo sits on background. Use corner or pip only for a small reference.`,
     `captionPos must be one of: ${CAPTION_POSITIONS.join(', ')}.`,
-    `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}.`,
-    `overlay.position must be one of: ${positions.join(', ')}.`,
-    'overlay.query is a short stock-photo search when kind is image, else "".',
-    'caption is the lyric line. Do not add keys that are not listed.',
+    `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}. Prefer none. overlay.effect stays none unless kind is effect.`,
+    'Example. "Welcome back" -> clean. "The city was on fire that night" -> effect warm, kind image, query "city fire night". "So what did you eat" -> clean. "Wait, look" -> effect flash, kind none.',
     JSON.stringify(lines.map((line) => ({
       lineId: line.lineId,
       character: line.character,
@@ -530,10 +549,10 @@ async function editPlan(req, res) {
       headers: { Authorization: `Bearer ${groq}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model,
-        temperature: 0.4,
+        temperature: 0.2,
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: 'You plan podcast video edits. Reply with JSON only.' },
+          { role: 'system', content: 'You are a restrained podcast editor. Most lines stay clean. Add a photo or an effect only when the lyric names a picture or a real mood shift. Reply with JSON only.' },
           { role: 'user', content: prompt },
         ],
       }),
@@ -558,11 +577,32 @@ async function editPlan(req, res) {
     return;
   }
   const rawCues = Array.isArray(parsed.cues) ? parsed.cues : [];
-  const cues = lines.map((line, i) => sanitizeCue(
-    { ...(rawCues[i] || {}), lineId: line.lineId, caption: rawCues[i]?.caption || line.text },
-    device,
-    laneCount
-  ));
+  const cues = lines.map((line, i) => {
+    const raw = rawCues[i] || {};
+    const query = raw?.overlay?.query || raw?.keyword || '';
+    const cue = sanitizeCue(
+      {
+        ...raw,
+        lineId: line.lineId,
+        caption: useCaptions ? (raw?.caption || line.text) : '',
+        overlay: { ...(raw.overlay || {}), query },
+      },
+      device,
+      laneCount
+    );
+    if (!useCaptions) cue.caption = '';
+    if (!useCamera) cue.camera = -1;
+    if (!useVideoEffects) {
+      cue.effect = 'none';
+      if (cue.overlay.kind === 'effect') cue.overlay.kind = 'none';
+    }
+    if (!useAssets && cue.overlay.kind === 'image') {
+      cue.overlay.kind = 'none';
+      cue.overlay.imageUrl = '';
+    }
+    if (cue.overlay.kind !== 'image') cue.overlay.query = '';
+    return cue;
+  });
   sendJson(res, 200, { cues });
 }
 
@@ -577,16 +617,29 @@ async function editAssets(url, res) {
     sendJson(res, 400, { error: 'Missing query' });
     return;
   }
-  const resp = await fetch(
-    `https://api.pexels.com/v1/search?per_page=1&query=${encodeURIComponent(query)}`,
-    { headers: { Authorization: pexels } }
-  );
+  const orientation = ['landscape', 'portrait', 'square'].includes(url.searchParams.get('orientation') || '')
+    ? url.searchParams.get('orientation')
+    : '';
+  const qs = new URLSearchParams({ query, per_page: '8' });
+  if (orientation) qs.set('orientation', orientation);
+  const resp = await fetch(`https://api.pexels.com/v1/search?${qs}`, { headers: { Authorization: pexels } });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     sendJson(res, 502, { error: data?.error || `Pexels failed (${resp.status})` });
     return;
   }
-  const photo = data?.photos?.[0];
+  const photos = Array.isArray(data?.photos) ? data.photos : [];
+  const words = query.toLowerCase().split(/\s+/).filter((word) => word.length > 2);
+  let photo = photos[0] || null;
+  let best = -1;
+  photos.forEach((item) => {
+    const alt = String(item?.alt || '').toLowerCase();
+    const score = words.reduce((n, word) => n + (alt.includes(word) ? 1 : 0), 0);
+    if (score > best) {
+      best = score;
+      photo = item;
+    }
+  });
   if (!photo) {
     sendJson(res, 404, { error: 'No photo for that search' });
     return;

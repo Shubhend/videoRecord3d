@@ -51,6 +51,32 @@ export function overlaysForDevice(device) {
   return OVERLAY_POSITIONS.filter((id) => !NO_HALF.has(id));
 }
 
+export function normalizeEditOptions(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    captions: src.captions !== false,
+    assets: src.assets !== false,
+    videoEffects: src.videoEffects !== false,
+    camera: src.camera !== false,
+  };
+}
+
+/** Hide layers the editor turned off, without deleting the saved cue. */
+export function presentCue(cue, options) {
+  if (!cue) return null;
+  const flags = normalizeEditOptions(options);
+  const overlay = { ...(cue.overlay || {}) };
+  const next = { ...cue, overlay };
+  if (!flags.captions) next.caption = '';
+  if (!flags.videoEffects) {
+    next.effect = 'none';
+    if (overlay.kind === 'effect') overlay.kind = 'none';
+  }
+  if (!flags.assets && overlay.kind === 'image') overlay.kind = 'none';
+  if (!flags.camera) next.camera = -1;
+  return next;
+}
+
 export function sanitizeCue(raw, device, laneCount = 1) {
   const allowed = overlaysForDevice(device);
   const maxLane = Math.max(0, laneCount - 1);
@@ -78,7 +104,7 @@ export function sanitizeCue(raw, device, laneCount = 1) {
 export function normalizeEdit(raw, laneCount = 1) {
   const device = EDIT_DEVICES[raw?.device] ? raw.device : 'desktop';
   const cues = (Array.isArray(raw?.cues) ? raw.cues : []).map((cue) => sanitizeCue(cue, device, laneCount));
-  return { device, cues };
+  return { device, cues, options: normalizeEditOptions(raw?.options) };
 }
 
 /** One row per script line. Keeps a previous cue when the line id matches. */
@@ -93,7 +119,7 @@ export function syncCues(edit, lines, laneCount) {
       laneCount
     );
   });
-  return { device, cues };
+  return { device, cues, options: normalizeEditOptions(edit?.options) };
 }
 
 export function overlayRect(position, w, h) {
@@ -149,9 +175,7 @@ function fillEffect(ctx, effect, x, y, w, h, elapsed) {
     ctx.fillStyle = 'rgba(20,70,220,0.38)';
     ctx.fillRect(x, y, w, h);
   } else if (effect === 'flash') {
-    const burst = elapsed < 0.4 ? 1 - elapsed / 0.4 : 0;
-    const pulse = Math.max(0, Math.sin((elapsed * Math.PI) / 0.85));
-    const a = Math.max(burst * 0.9, pulse * 0.42);
+    const a = elapsed < 0.35 ? 0.82 * (1 - elapsed / 0.35) : 0;
     if (a > 0.04) {
       ctx.fillStyle = `rgba(255,255,255,${a})`;
       ctx.fillRect(x, y, w, h);

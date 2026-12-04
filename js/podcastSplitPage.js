@@ -31,6 +31,7 @@ import {
   deviceSize,
   overlaysForDevice,
   paintEditOverlays,
+  presentCue,
   sanitizeCue,
   syncCues,
 } from './podcastSplitEditCatalog.js';
@@ -1432,9 +1433,9 @@ function applyDeviceFrame() {
 
 function applyLiveGrade(cue, elapsed) {
   const effect = cue?.effect;
-  if (effect === 'dim') stageEl.style.filter = 'brightness(0.62)';
-  else if (effect === 'warm') stageEl.style.filter = 'sepia(0.5) saturate(1.45)';
-  else if (effect === 'cool') stageEl.style.filter = 'hue-rotate(190deg) saturate(0.75) brightness(0.95)';
+  if (effect === 'dim') stageEl.style.filter = 'brightness(0.75)';
+  else if (effect === 'warm') stageEl.style.filter = 'sepia(0.35) saturate(1.25)';
+  else if (effect === 'cool') stageEl.style.filter = 'hue-rotate(170deg) saturate(0.8)';
   else stageEl.style.filter = '';
   const zoom = effect === 'zoom' ? 1 + Math.min(0.16, elapsed * 0.05) : 1;
   if (zoom !== 1) {
@@ -1445,31 +1446,73 @@ function applyLiveGrade(cue, elapsed) {
   }
 }
 
+const DEVICE_LABELS = {
+  phone: 'Phone',
+  'phone-landscape': 'Phone landscape',
+  tablet: 'Tablet',
+  'tablet-landscape': 'Tablet landscape',
+  desktop: 'Desktop',
+  'desktop-2k': 'Desktop 2K',
+  square: 'Square',
+};
+
+function editFlags() {
+  return scene.edit?.options || { captions: true, assets: true, videoEffects: true, camera: true };
+}
+
+function shownCue(cue) {
+  return presentCue(cue, editFlags());
+}
+
+function syncEditOptionUi() {
+  const flags = editFlags();
+  const root = $('edit-timeline');
+  if (!root) return;
+  root.dataset.captions = flags.captions ? '1' : '0';
+  root.dataset.assets = flags.assets ? '1' : '0';
+  root.dataset.effects = flags.videoEffects ? '1' : '0';
+  root.dataset.camera = flags.camera ? '1' : '0';
+  root.querySelectorAll('[data-opt]').forEach((input) => {
+    input.checked = flags[input.dataset.opt] !== false;
+  });
+}
+
 function renderEditGrid() {
   const grid = $('edit-grid');
   if (!grid || !editOpen) return;
   scene.edit = syncCues(scene.edit, lines, scene.count);
+  syncEditOptionUi();
+  const flags = editFlags();
   const positions = overlaysForDevice(scene.edit.device);
-  const cameras = ['<option value="-1">Split</option>']
+  const cameras = ['<option value="-1">Keep split</option>']
     .concat(scene.lanes.map((lane, i) => `<option value="${i}">${esc(lane.label || `Character ${i + 1}`)}</option>`))
     .join('');
   grid.innerHTML = scene.edit.cues.map((cue, i) => {
     const line = lines.find((item) => item.id === cue.lineId);
     const active = liveShot.cue?.lineId === cue.lineId ? ' active' : '';
     const title = esc(line?.text || cue.caption || `Line ${i + 1}`);
+    const chips = [];
+    if (flags.videoEffects && cue.effect !== 'none') chips.push(cue.effect);
+    if (flags.assets && cue.overlay.kind === 'image') chips.push(cue.overlay.query || 'Photo');
+    if (flags.camera && cue.camera >= 0) chips.push(scene.lanes[cue.camera]?.label || `Camera ${cue.camera + 1}`);
+    if (flags.captions && cue.caption) chips.push('Caption');
+    const chipHtml = chips.length
+      ? chips.map((chip) => `<span class="tl-chip">${esc(chip)}</span>`).join('')
+      : '<span class="tl-chip quiet">Clean</span>';
     return `<div class="edit-row${active}" data-i="${i}">
-      <span class="tl-kicker">Line ${i + 1}</span>
+      <span class="tl-kicker">Line ${String(i + 1).padStart(2, '0')}</span>
       <button type="button" class="tl-title" data-act="focus">${title}</button>
-      <label>Camera</label><select data-field="camera">${cameras.replace(`value="${cue.camera}"`, `value="${cue.camera}" selected`)}</select>
-      <label>Caption</label><input type="text" data-field="caption" value="${esc(cue.caption)}" />
-      <label>Caption position</label><select data-field="captionPos">${optionList(CAPTION_POSITIONS, cue.captionPos)}</select>
-      <label>Effect</label><select data-field="effect">${optionList(EFFECTS, cue.effect)}</select>
-      <label>Overlay</label><select data-field="kind">${optionList(OVERLAY_KINDS, cue.overlay.kind)}</select>
-      <label>Overlay effect</label><select data-field="overlayEffect"${cue.overlay.kind === 'effect' ? '' : ' disabled'}>${optionList(EFFECTS, cue.overlay.effect)}</select>
-      <label>Asset position</label><select data-field="position">${optionList(positions, positions.includes(cue.overlay.position) ? cue.overlay.position : 'background')}</select>
-      <label>Asset search</label><input type="text" data-field="query" value="${esc(cue.overlay.query)}" ${cue.overlay.kind === 'image' ? '' : 'disabled'} />
-      <button type="button" class="secondary" data-act="asset" ${cue.overlay.kind === 'image' ? '' : 'disabled'}>Pick asset</button>
-      ${cue.overlay.imageUrl ? `<img alt="" src="${esc(cue.overlay.imageUrl)}" /><span class="hint">${esc(cue.overlay.credit)}</span>` : ''}
+      <div class="tl-chips">${chipHtml}</div>
+      <label class="tl-field field-camera">Camera<select data-field="camera">${cameras.replace(`value="${cue.camera}"`, `value="${cue.camera}" selected`)}</select></label>
+      <label class="tl-field field-caption">Caption<input type="text" data-field="caption" value="${esc(cue.caption)}" /></label>
+      <label class="tl-field field-caption">Caption position<select data-field="captionPos">${optionList(CAPTION_POSITIONS, cue.captionPos)}</select></label>
+      <label class="tl-field field-effect">Video effect<select data-field="effect">${optionList(EFFECTS, cue.effect)}</select></label>
+      <label class="tl-field field-asset">Asset<select data-field="kind">${optionList(OVERLAY_KINDS, cue.overlay.kind)}</select></label>
+      <label class="tl-field field-effect">Region effect<select data-field="overlayEffect"${cue.overlay.kind === 'effect' ? '' : ' disabled'}>${optionList(EFFECTS, cue.overlay.effect)}</select></label>
+      <label class="tl-field field-asset">Placement<select data-field="position">${optionList(positions, positions.includes(cue.overlay.position) ? cue.overlay.position : 'background')}</select></label>
+      <label class="tl-field field-asset">Pexels search<input type="text" data-field="query" value="${esc(cue.overlay.query)}" ${cue.overlay.kind === 'image' ? '' : 'disabled'} /></label>
+      <button type="button" class="secondary field-asset" data-act="asset" ${cue.overlay.kind === 'image' ? '' : 'disabled'}>Find photo</button>
+      ${cue.overlay.imageUrl ? `<img class="field-asset" alt="" src="${esc(cue.overlay.imageUrl)}" /><span class="hint field-asset">${esc(cue.overlay.credit)}</span>` : ''}
       <button type="button" class="secondary" data-act="preview">Preview line</button>
     </div>`;
   }).join('');
@@ -1535,11 +1578,12 @@ function startPreviewPaint() {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const elapsed = (performance.now() - liveShot.t0) / 1000;
-    applyLiveGrade(liveShot.cue, elapsed);
-    const grade = liveShot.cue.effect;
+    const view = shownCue(liveShot.cue);
+    applyLiveGrade(view, elapsed);
+    const grade = view.effect;
     const paintCue = grade === 'dim' || grade === 'warm' || grade === 'cool'
-      ? { ...liveShot.cue, effect: 'none' }
-      : liveShot.cue;
+      ? { ...view, effect: 'none' }
+      : view;
     const behind = paintCue.overlay?.position === 'background';
     if (behind) {
       ctx.save();
@@ -1565,7 +1609,7 @@ async function showLiveCue(line) {
     row.classList.toggle('active', item?.lineId === line.id);
   });
   liveShot.image = await cachedImage(cue?.overlay?.kind === 'image' ? cue.overlay.imageUrl : '');
-  applyCameraCut(cue);
+  applyCameraCut(shownCue(cue));
   startPreviewPaint();
 }
 
@@ -1583,7 +1627,10 @@ async function pickEditAsset(i) {
   const cue = scene.edit.cues[i];
   const query = cue?.overlay?.query?.trim();
   if (!query) throw new Error('Enter an asset search first');
-  const res = await fetch(`./api/assets/edit/assets?query=${encodeURIComponent(query)}`);
+  const orient = scene.edit?.device === 'phone' || scene.edit?.device === 'tablet'
+    ? 'portrait'
+    : scene.edit?.device === 'square' ? 'square' : 'landscape';
+  const res = await fetch(`./api/assets/edit/assets?query=${encodeURIComponent(query)}&orientation=${orient}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Asset search failed');
   cue.overlay.imageUrl = data.imageUrl;
@@ -1596,13 +1643,14 @@ async function pickEditAsset(i) {
 
 async function runEditPlan() {
   scene.edit = syncCues(scene.edit, lines, scene.count);
-  setStatus('Edit:', 'Asking Groq for effects, captions, and assets…', 'warn');
+  setStatus('Edit:', 'Reading the lyrics for a few real pictures and looks…', 'warn');
   const res = await fetch('./api/assets/edit/plan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       device: scene.edit.device,
       laneCount: scene.count,
+      options: editFlags(),
       lines: lines.map((line) => ({ lineId: line.id, character: laneLabel(line.lane), text: line.text })),
     }),
   });
@@ -1621,12 +1669,12 @@ async function runEditPlan() {
   }
   scheduleAutosave();
   renderEditGrid();
-  setStatus('Edit ready:', 'Adjust the grid, then export. The file uses the selected device.', 'ok');
+  setStatus('Edit ready:', 'Most lines stay clean. Change a block on the timeline, then export.', 'ok');
 }
 
 function bindEditMode() {
   const device = $('edit-device');
-  device.innerHTML = Object.keys(EDIT_DEVICES).map((id) => `<option value="${id}">${id}</option>`).join('');
+  device.innerHTML = Object.keys(EDIT_DEVICES).map((id) => `<option value="${id}">${DEVICE_LABELS[id] || id}</option>`).join('');
   device.value = scene.edit?.device || 'desktop';
   device.addEventListener('change', () => {
     scene.edit.device = device.value;
@@ -1641,6 +1689,7 @@ function bindEditMode() {
       scene.edit = syncCues(scene.edit, lines, scene.count);
       device.value = scene.edit.device;
       $('edit-timeline').hidden = false;
+      syncEditOptionUi();
       applyDeviceFrame();
       renderEditGrid();
     } else {
@@ -1652,6 +1701,15 @@ function bindEditMode() {
   });
   $('btn-edit-plan').addEventListener('click', () => {
     runEditPlan().catch((err) => setStatus('Edit failed:', err?.message || String(err), 'err'));
+  });
+  $('edit-options').addEventListener('change', (ev) => {
+    const key = ev.target?.dataset?.opt;
+    if (!key) return;
+    scene.edit.options = { ...editFlags(), [key]: ev.target.checked };
+    syncEditOptionUi();
+    renderEditGrid();
+    if (liveShot.cue) applyCameraCut(shownCue(liveShot.cue));
+    scheduleAutosave();
   });
   $('edit-grid').addEventListener('change', (ev) => {
     const row = ev.target.closest?.('.edit-row');
@@ -1724,7 +1782,7 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
   if (exportRecord) {
     const layout = LAYOUTS[scene.layoutId] ?? LAYOUTS.full;
     stageRecorder = new PodcastStageRecorder({ format: exportFormat === 'webm' ? 'webm' : 'mp4' });
-    stageRecorder._editShot = () => (editOpen && liveShot.cue ? liveShot : null);
+    stageRecorder._editShot = () => (editOpen && liveShot.cue ? { ...liveShot, cue: shownCue(liveShot.cue) } : null);
     try {
       await stageRecorder.start({ stageEl, laneViews, cols: layout.cols });
     } catch (err) {
