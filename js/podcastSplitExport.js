@@ -186,23 +186,19 @@ export class PodcastStageRecorder {
         ctx.restore();
       };
       if (portrait) {
-        const cover = placedRect(sample.sw, sample.sh, box, 'cover');
+        const plate = this._facePlate(sample, gl, lane, flipVideo);
+        const cover = placedRect(plate.width, plate.height, box, 'cover');
         ctx.save();
         ctx.filter = 'blur(42px)';
-        if (flipVideo) {
-          ctx.translate(x + cellW, y);
-          ctx.scale(-1, 1);
-          ctx.translate(-x, -y);
-        }
-        ctx.drawImage(sample.video, sample.sx, sample.sy, sample.sw, sample.sh, cover.x - 48, cover.y - 48, cover.w + 96, cover.h + 96);
+        ctx.drawImage(plate, 0, 0, plate.width, plate.height, cover.x - 48, cover.y - 48, cover.w + 96, cover.h + 96);
         ctx.restore();
         ctx.fillStyle = 'rgba(0,0,0,0.28)';
         ctx.fillRect(x, y, cellW, cellH);
-        paintLayer(sample.video, sample.sx, sample.sy, sample.sw, sample.sh, flipVideo);
+        paintLayer(plate, 0, 0, plate.width, plate.height, false);
       } else if (bg?.width > 0) {
         paintLayer(bg, 0, 0, bg.width, bg.height, flipVideo);
       }
-      if (gl?.width > 0) {
+      if (gl?.width > 0 && !portrait) {
         if (lane.renderer && lane.scene && lane.camera) lane.renderer.render(lane.scene, lane.camera);
         paintLayer(gl, 0, 0, gl.width, gl.height, false);
       }
@@ -211,6 +207,37 @@ export class PodcastStageRecorder {
     ctx.restore();
     if (cue) paintEditOverlays(ctx, exportW, exportH, cue, shot?.image, elapsed, 'front');
     return { width: exportW, height: exportH };
+  }
+
+  /** Video and the 3D face together, so the blurred phone background shows the character too. */
+  _facePlate(sample, gl, lane, flipVideo) {
+    if (!this._plate) this._plate = document.createElement('canvas');
+    const plate = this._plate;
+    const w = Math.max(2, Math.round(sample.sw));
+    const h = Math.max(2, Math.round(sample.sh));
+    if (plate.width !== w || plate.height !== h) {
+      plate.width = w;
+      plate.height = h;
+    }
+    const ctx = plate.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (flipVideo) {
+      ctx.save();
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(sample.video, sample.sx, sample.sy, sample.sw, sample.sh, 0, 0, w, h);
+      ctx.restore();
+    } else {
+      ctx.drawImage(sample.video, sample.sx, sample.sy, sample.sw, sample.sh, 0, 0, w, h);
+    }
+    if (gl?.width > 0) {
+      if (lane.renderer && lane.scene && lane.camera) lane.renderer.render(lane.scene, lane.camera);
+      ctx.drawImage(gl, 0, 0, gl.width, gl.height, 0, 0, w, h);
+    }
+    return plate;
   }
 
   async start({ stageEl, laneViews, cols }) {

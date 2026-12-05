@@ -1140,6 +1140,26 @@ function addLine(afterId = '') {
   scheduleAutosave();
 }
 
+function applyPastedScript() {
+  const parts = String($('script-paste')?.value || '')
+    .split(/\r?\n/)
+    .map((row) => row.trim())
+    .filter(Boolean);
+  if (!parts.length) {
+    setStatus('Script:', 'Add one spoken line per row', 'warn');
+    return;
+  }
+  const count = Math.max(1, scene.count || 1);
+  lines = parts.map((text, i) => toRuntimeLine({
+    id: newLineId(),
+    lane: i % count,
+    text,
+  }));
+  renderLines();
+  scheduleAutosave();
+  setStatus('Script:', `${lines.length} line${lines.length === 1 ? '' : 's'} assigned across ${count} character${count === 1 ? '' : 's'}`, 'ok');
+}
+
 function invalidateAudio(line) {
   line.blob = null;
   line.duration = 0;
@@ -2288,6 +2308,7 @@ $('api-timeout').addEventListener('input', (ev) => {
 });
 
 $('btn-add-line').addEventListener('click', () => addLine());
+$('btn-script-apply').addEventListener('click', () => applyPastedScript());
 $('btn-gen-all').addEventListener('click', () =>
   runGenerate(lines.filter((l) => l.status !== 'ready' && l.text.trim()))
 );

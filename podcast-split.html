@@ -614,6 +614,12 @@
 
         <div class="panel" id="script-panel">
           <h3>4. Script and audio</h3>
+          <label class="field-label" for="script-paste">Paste a script</label>
+          <textarea id="script-paste" rows="7" placeholder="One spoken line per row"></textarea>
+          <div class="btn-row">
+            <button type="button" id="btn-script-apply" class="secondary">Assign lines</button>
+          </div>
+          <p class="hint">Each row becomes one line. With one character, every line is theirs. With two or more, rows go character 1, character 2, and so on, then repeat.</p>
           <div class="btn-row">
             <button type="button" id="btn-add-line" class="secondary">+ Add line</button>
             <button type="button" id="btn-gen-all" class="primary">Generate all</button>
