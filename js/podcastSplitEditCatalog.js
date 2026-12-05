@@ -148,22 +148,111 @@ export function overlayRect(position, w, h) {
   }
 }
 
-function captionBox(pos, w, h) {
-  const pad = Math.round(Math.min(w, h) * 0.05);
-  const bw = Math.round(w * 0.8);
-  const bh = Math.round(Math.min(h * 0.12, 120));
-  const map = {
-    'bottom-center': { x: (w - bw) / 2, y: h - bh - pad },
-    'bottom-left': { x: pad, y: h - bh - pad },
-    'bottom-right': { x: w - bw - pad, y: h - bh - pad },
-    'lower-third': { x: pad, y: h - bh * 1.8 - pad },
-    'middle-center': { x: (w - bw) / 2, y: (h - bh) / 2 },
-    'top-center': { x: (w - bw) / 2, y: pad },
-    'top-left': { x: pad, y: pad },
-    'top-right': { x: w - bw - pad, y: pad },
+function roundRect(ctx, x, y, w, h, r) {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function wrapCaptionLines(ctx, text, maxWidth) {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  const lines = [];
+  let current = '';
+  words.forEach((word) => {
+    const trial = current ? `${current} ${word}` : word;
+    if (current && ctx.measureText(trial).width > maxWidth) {
+      lines.push(current);
+      current = word;
+    } else current = trial;
+  });
+  if (current) lines.push(current);
+  if (lines.length <= 2) return lines;
+  let last = lines[1];
+  while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) last = last.slice(0, -1).trimEnd();
+  return [lines[0], `${last}…`];
+}
+
+function boxesOverlap(a, b) {
+  if (!a || !b) return false;
+  const pad = 10;
+  return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
+}
+
+function placeCaption(pos, boxW, boxH, w, h, blocked) {
+  const margin = Math.round(Math.min(w, h) * 0.055);
+  const cx = (w - boxW) / 2;
+  const spots = {
+    'bottom-center': { x: cx, y: h - boxH - margin },
+    'bottom-left': { x: margin, y: h - boxH - margin },
+    'bottom-right': { x: w - boxW - margin, y: h - boxH - margin },
+    'lower-third': { x: margin, y: h - boxH - margin * 2.4 },
+    'middle-center': { x: cx, y: (h - boxH) / 2 },
+    'top-center': { x: cx, y: margin },
+    'top-left': { x: margin, y: margin },
+    'top-right': { x: w - boxW - margin, y: margin },
   };
-  const at = map[pos] || map['bottom-center'];
-  return { x: at.x, y: at.y, w: bw, h: bh };
+  const first = spots[pos] || spots['bottom-center'];
+  const order = [
+    first,
+    spots['bottom-center'],
+    spots['top-center'],
+    spots['bottom-left'],
+    spots['top-left'],
+  ];
+  for (const at of order) {
+    const box = { x: at.x, y: at.y, w: boxW, h: boxH };
+    if (!boxesOverlap(box, blocked)) return box;
+  }
+  return { x: first.x, y: first.y, w: boxW, h: boxH };
+}
+
+function paintCaption(ctx, w, h, cue) {
+  const text = String(cue?.caption || '').replace(/\s+/g, ' ').trim();
+  if (!text) return;
+  const size = Math.max(16, Math.round(Math.min(w, h) * 0.038));
+  const weight = 600;
+  ctx.save();
+  ctx.font = `${weight} ${size}px "Segoe UI", system-ui, sans-serif`;
+  ctx.letterSpacing = `${Math.max(0.2, size * 0.02)}px`;
+  const maxText = Math.round(w * 0.68);
+  const lines = wrapCaptionLines(ctx, text, maxText);
+  if (!lines.length) {
+    ctx.restore();
+    return;
+  }
+  const lineH = Math.round(size * 1.28);
+  const padX = Math.round(size * 0.85);
+  const padY = Math.round(size * 0.5);
+  const textW = Math.max(...lines.map((line) => ctx.measureText(line).width));
+  const boxW = Math.ceil(textW + padX * 2);
+  const boxH = lines.length * lineH + padY * 2;
+  const overlay = cue.overlay?.kind && cue.overlay.kind !== 'none'
+    ? overlayRect(cue.overlay.position, w, h)
+    : null;
+  const box = placeCaption(cue.captionPos, boxW, boxH, w, h, overlay);
+  const radius = Math.round(size * 0.45);
+  ctx.shadowColor = 'rgba(0,0,0,0.45)';
+  ctx.shadowBlur = Math.round(size * 0.7);
+  ctx.shadowOffsetY = Math.round(size * 0.15);
+  roundRect(ctx, box.x, box.y, box.w, box.h, radius);
+  ctx.fillStyle = 'rgba(8, 10, 14, 0.78)';
+  ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = '#f4f7fb';
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left';
+  lines.forEach((line, i) => {
+    ctx.fillText(line, box.x + padX, box.y + padY + i * lineH);
+  });
+  ctx.restore();
 }
 
 function fillEffect(ctx, effect, x, y, w, h, elapsed) {
@@ -233,24 +322,7 @@ export function paintEditOverlays(ctx, w, h, cue, image, elapsed = 0, pass = 'fr
     const rect = overlayRect(overlay.position, w, h);
     if (overlay.kind === 'image') drawCover(ctx, image, rect, overlay.position === 'full' ? 0.45 : 1);
     else fillEffect(ctx, overlay.effect, rect.x, rect.y, rect.w, rect.h, elapsed);
-    if (overlay.kind === 'image' && overlay.credit) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(255,255,255,0.8)';
-      ctx.font = `${Math.max(10, Math.round(h * 0.018))}px system-ui, sans-serif`;
-      ctx.fillText(overlay.credit, rect.x + 6, rect.y + rect.h - 8);
-      ctx.restore();
-    }
   }
   fillEffect(ctx, cue.effect, 0, 0, w, h, elapsed);
-  const text = (cue.caption || '').trim();
-  if (!text) return;
-  const box = captionBox(cue.captionPos, w, h);
-  ctx.save();
-  ctx.fillStyle = 'rgba(0,0,0,0.55)';
-  ctx.fillRect(box.x, box.y, box.w, box.h);
-  ctx.fillStyle = '#fff';
-  ctx.font = `${Math.max(14, Math.round(h * 0.035))}px system-ui, sans-serif`;
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text.slice(0, 180), box.x + 10, box.y + box.h / 2, box.w - 20);
-  ctx.restore();
+  paintCaption(ctx, w, h, cue);
 }

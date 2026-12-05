@@ -1633,7 +1633,7 @@ function renderEditGrid() {
       <label class="tl-field field-asset">Placement<select data-field="position">${optionList(positions, positions.includes(cue.overlay.position) ? cue.overlay.position : 'background')}</select></label>
       <label class="tl-field field-asset">Pexels search<input type="text" data-field="query" value="${esc(cue.overlay.query)}" ${cue.overlay.kind === 'image' ? '' : 'disabled'} /></label>
       <button type="button" class="secondary field-asset" data-act="asset" ${cue.overlay.kind === 'image' ? '' : 'disabled'}>Find photo</button>
-      ${cue.overlay.imageUrl ? `<img class="field-asset" alt="" src="${esc(cue.overlay.imageUrl)}" /><span class="hint field-asset">${esc(cue.overlay.credit)}</span>` : ''}
+      ${cue.overlay.imageUrl ? `<img class="field-asset" alt="" src="${esc(cue.overlay.imageUrl)}" />` : ''}
       <button type="button" class="secondary" data-act="preview">Preview line</button>
     </div>`;
   }).join('');
