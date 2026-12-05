@@ -606,7 +606,7 @@ async function editPlan(req, res) {
       ? 'Images: Most spoken lines get a photo. Skip only a short greeting or filler. Turn the line into a photograph: a place, object, weather, crowd, or the picture the feeling looks like. Query is 2-4 Pexels words, specific and attractive, not the whole sentence. Good: "neon city night", "rain on cafe window", "concert crowd lights".'
       : 'Images: Always use kind none and query empty.',
     useAssets
-      ? `Image position must be one of: ${['top-half', 'bottom-half', 'left-half', 'right-half', 'pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'top-banner', 'bottom-banner'].filter((id) => positions.includes(id)).join(', ') || 'pip'}. Vary the position every line. Never use background or full, because that covers the host. A half-frame or a corner keeps the face visible and the frame interesting.`
+      ? `Image position must be one of: ${['top-half', 'bottom-half', 'left-half', 'right-half', 'pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'top-banner', 'bottom-banner'].filter((id) => positions.includes(id)).join(', ') || 'pip'}. Vary the position every line. Never use background or full. On a phone, top-half sits above the host and bottom-half sits below, so the person is not covered. Desktop must not use a half-frame.`
       : '',
     `captionPos must be one of: ${CAPTION_POSITIONS.join(', ')}.`,
     `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}.`,

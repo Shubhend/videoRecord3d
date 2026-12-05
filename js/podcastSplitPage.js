@@ -1540,6 +1540,18 @@ function applyDeviceFrame() {
   });
 }
 
+function applyHalfAssetLayout(cue) {
+  const portrait = scene.edit?.device === 'phone' || scene.edit?.device === 'tablet';
+  const pos = portrait && cue?.overlay?.kind === 'image' ? cue.overlay.position : '';
+  stageEl.style.boxSizing = 'border-box';
+  stageEl.style.paddingTop = '';
+  stageEl.style.paddingBottom = '';
+  if (pos !== 'top-half' && pos !== 'bottom-half') return;
+  const half = `${Math.round(stageEl.clientHeight / 2)}px`;
+  if (pos === 'top-half') stageEl.style.paddingTop = half;
+  else stageEl.style.paddingBottom = half;
+}
+
 function applyLiveGrade(cue, elapsed) {
   const effect = cue?.effect;
   if (effect === 'dim') stageEl.style.filter = 'brightness(0.75)';
@@ -1688,6 +1700,7 @@ function startPreviewPaint() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const elapsed = (performance.now() - liveShot.t0) / 1000;
     const view = shownCue(liveShot.cue);
+    applyHalfAssetLayout(view);
     applyLiveGrade(view, elapsed);
     const grade = view.effect;
     const paintCue = grade === 'dim' || grade === 'warm' || grade === 'cool'
@@ -1727,6 +1740,8 @@ function clearLiveCue() {
   liveShot.image = null;
   stageEl.style.transform = '';
   stageEl.style.filter = '';
+  stageEl.style.paddingTop = '';
+  stageEl.style.paddingBottom = '';
   stageEl.classList.remove('edit-solo');
   laneViews.forEach((view) => view.cellEl.classList.remove('edit-focus'));
   document.querySelectorAll('#edit-grid .edit-row.active').forEach((row) => row.classList.remove('active'));

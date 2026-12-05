@@ -32,7 +32,6 @@ export const EDIT_DEVICES = Object.freeze({
 });
 
 const PORTRAIT = new Set(['phone', 'tablet']);
-const LANDSCAPE = new Set(['desktop', 'desktop-2k', 'phone-landscape', 'tablet-landscape']);
 const NO_VERTICAL_HALF = new Set(['top-half', 'bottom-half']);
 const NO_SIDE_HALF = new Set(['left-half', 'right-half']);
 const NO_HALF = new Set([...NO_VERTICAL_HALF, ...NO_SIDE_HALF]);
@@ -47,7 +46,6 @@ export function deviceSize(device) {
 
 export function overlaysForDevice(device) {
   if (PORTRAIT.has(device)) return OVERLAY_POSITIONS.filter((id) => !NO_SIDE_HALF.has(id));
-  if (LANDSCAPE.has(device)) return OVERLAY_POSITIONS.filter((id) => !NO_VERTICAL_HALF.has(id));
   return OVERLAY_POSITIONS.filter((id) => !NO_HALF.has(id));
 }
 
@@ -83,7 +81,7 @@ export function sanitizeCue(raw, device, laneCount = 1) {
   let camera = Math.round(Number(raw?.camera));
   if (!Number.isFinite(camera) || camera < -1 || camera > maxLane) camera = -1;
   const kind = oneOf(raw?.overlay?.kind, OVERLAY_KINDS, 'none');
-  const position = oneOf(raw?.overlay?.position, allowed, 'background');
+  const position = oneOf(raw?.overlay?.position, allowed, 'pip');
   return {
     lineId: String(raw?.lineId || ''),
     camera,

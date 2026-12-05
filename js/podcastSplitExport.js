@@ -13,6 +13,19 @@ const DEFAULT_EXPORT_WIDTH = 1280;
 const BITRATE_MP4 = { video: 6_000_000, audio: 192_000 };
 const BITRATE_WEBM_HQ = { video: 14_000_000, audio: 256_000 };
 
+function cellBox(x, y, w, h) {
+  return { x, y, w, h };
+}
+
+/** On a tall phone frame, a top or bottom photo keeps the other half for the full character. */
+function characterBox(box, cue, portrait) {
+  const pos = cue?.overlay?.kind === 'image' ? cue.overlay.position : '';
+  if (!portrait || (pos !== 'top-half' && pos !== 'bottom-half')) return box;
+  const h = box.h / 2;
+  if (pos === 'top-half') return { x: box.x, y: box.y + h, w: box.w, h };
+  return { x: box.x, y: box.y, w: box.w, h };
+}
+
 /** Fit or cover `src` inside `box`, centered. */
 function placedRect(srcW, srcH, box, mode) {
   const sw = Math.max(1, srcW);
@@ -162,7 +175,7 @@ export class PodcastStageRecorder {
       const lane = laneViews[laneIndex].lane;
       const bg = lane.bgPreview;
       const gl = lane.renderer?.domElement;
-      const box = { x, y, w: cellW, h: cellH };
+      const box = characterBox(cellBox(x, y, cellW, cellH), cue, exportH > exportW);
       const sample = videoSample(lane);
       const portrait = exportH > exportW && sample;
       ctx.fillStyle = '#000';
