@@ -2,16 +2,37 @@ import { defineConfig } from 'vite';
 import { resolve } from 'path';
 import { assetsDiskPlugin } from './scripts/assetsDiskPlugin.js';
 
+// Same URLs as the import maps in the HTML pages. The public server proxies Vite
+// but does not serve /node_modules/.vite, so prebundled deps 404 and the page never starts.
+const CDN_IMPORTS = {
+  three: 'https://unpkg.com/three@0.160.0/build/three.module.js',
+  'mindar-face-three': 'https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-face-three.prod.js',
+  '@pixiv/three-vrm': 'https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@2.1.3/lib/three-vrm.module.js',
+};
+
+function cdnImportsPlugin() {
+  return {
+    name: 'cdn-imports',
+    enforce: 'pre',
+    resolveId(id) {
+      if (CDN_IMPORTS[id]) return { id: CDN_IMPORTS[id], external: true };
+      if (id.startsWith('three/addons/')) {
+        const rest = id.slice('three/addons/'.length);
+        return { id: `https://unpkg.com/three@0.160.0/examples/jsm/${rest}`, external: true };
+      }
+      return null;
+    },
+  };
+}
+
 export default defineConfig({
   base: './',
-  plugins: [assetsDiskPlugin()],
+  plugins: [cdnImportsPlugin(), assetsDiskPlugin()],
+  optimizeDeps: {
+    exclude: ['three', 'mindar-face-three', '@pixiv/three-vrm'],
+  },
   server: {
     allowedHosts: ['video.lovetoreads.com']
-  },
-  resolve: {
-    alias: {
-      'mindar-face-three': resolve(__dirname, 'node_modules/mind-ar/dist/mindar-face-three.prod.js'),
-    },
   },
   build: {
     outDir: 'dist',
