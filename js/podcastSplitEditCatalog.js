@@ -3,18 +3,24 @@
  * Face-follow does not import it.
  */
 
+//  'none', 'dim', 'warm', 'cool', 'vignette', 'flash', 'zoom', 'grain',
+
 export const EFFECTS = Object.freeze([
-  'none', 'dim', 'warm', 'cool', 'vignette', 'flash', 'zoom', 'grain',
+  'none', 'flash', 'zoom',
 ]);
+
+// 
 
 export const CAPTION_POSITIONS = Object.freeze([
   'bottom-center', 'bottom-left', 'bottom-right', 'lower-third',
   'middle-center', 'top-center', 'top-left', 'top-right',
 ]);
 
+// 'left-half', 'right-half', 'top-banner', 'bottom-banner',
+
 export const OVERLAY_POSITIONS = Object.freeze([
-  'background', 'full', 'top-half', 'bottom-half', 'left-half', 'right-half',
-  'top-banner', 'bottom-banner', 'mini-left', 'mini-right',
+  'background', 'full', 'top-half', 'bottom-half',
+   'mini-left', 'mini-right',
   'corner-tl', 'corner-tr', 'corner-bl', 'corner-br', 'pip',
 ]);
 
