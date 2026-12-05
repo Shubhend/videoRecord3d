@@ -506,10 +506,6 @@ function lyricKeyword(text) {
   return '';
 }
 
-function lineHasPicture(text) {
-  return /\b(city|street|road|rain|fire|ocean|sea|beach|mountain|car|train|bus|coffee|moon|sun|sunset|crowd|stage|forest|snow|house|home|room|sky|river|church|school|plane|phone|flower|dog|cat|window|desert|island|concert|restaurant|kitchen|office|park|bridge|castle|ship|boat|storm|cloud|garden|hospital|market|airport|night|store|shop|bar|cafe|tree|lake|tower|stadium|guitar|book|camera)\b/i.test(String(text || ''));
-}
-
 function clearPhoto(cue) {
   cue.overlay.kind = 'none';
   cue.overlay.query = '';
@@ -593,43 +589,34 @@ async function editPlan(req, res) {
 
   // Build AI prompt.
   const prompt = [
-    'You are an expert podcast video editor. Analyze the meaning of each spoken line using the surrounding conversation.',
+    'You are an expert podcast video editor. Make the cut visually rich and attractive. The host stays visible, and the words drive the pictures.',
     'Return exactly one valid JSON object: {"cues":[...]}. No explanations or Markdown.',
     'Generate exactly one cue per input line, in original order. Copy lineId exactly.',
     `Device: ${device}. Available speaker lanes: 0 to ${laneCount - 1}. Each line contains its speaker lane.`,
     useCamera
-      ? 'Camera: Use the actual speaker lane. Use -1 only for genuinely shared group dialogue. Never guess.'
+      ? 'Camera: Use the speaker lane so that person fills the frame. Use -1 only when the line is clearly to everyone.'
       : 'Camera: Always use -1.',
     useCaptions
-      ? `Caption: Clean transcription errors and punctuation without changing meaning. Keep under 90 characters. Never invent words. captionPos must be bottom-center.`
+      ? 'Caption: The spoken line, cleaned, under 90 characters. captionPos is bottom-center, or lower-third when a photo sits on the bottom.'
       : 'Caption: Always return an empty string.',
     useVideoEffects
-      ? `Effect: Allowed values: ${EFFECTS.join(', ')}. Use none by default. Apply an effect only when the emotional tone is unmistakable. Never repeat the same non-none effect three times consecutively.`
+      ? `Effect: one of ${EFFECTS.join(', ')}. Give most lines a look. none only for a one-word filler (yeah, okay, hi). warm = sun, fire, love, energy. cool = night, rain, tech, calm. dim = sad or serious. flash = a hit or a reveal. zoom = the important phrase. vignette = focus on the host. grain = memory or story. Change the effect as the mood changes. Do not use the same effect on three lines in a row.`
       : 'Effect: Always none.',
     useAssets
-      ? 'Images: Use kind image only when the spoken words explicitly identify a concrete, visually searchable subject, such as a named place, object, product, animal, vehicle, activity or weather.'
+      ? 'Images: Most spoken lines get a photo. Skip only a short greeting or filler. Turn the line into a photograph: a place, object, weather, crowd, or the picture the feeling looks like. Query is 2-4 Pexels words, specific and attractive, not the whole sentence. Good: "neon city night", "rain on cafe window", "concert crowd lights".'
       : 'Images: Always use kind none and query empty.',
     useAssets
-      ? 'Do not use images for abstract ideas, opinions, emotions, greetings, filler or general statements. Understand the complete dialogue before selecting an image. Never invent subjects or choose generic unrelated photos.'
-      : '',
-    useAssets
-      ? 'Image query: Use 2-4 specific Pexels stock-photo keywords describing the actual subject, not the entire sentence.'
-      : '',
-    useAssets
-      ? 'Image frequency: Most lines should have no image. Never use images on consecutive lines. Maximum one image in every three consecutive lines.'
-      : '',
-    useAssets
-      ? `Image position must be one of: ${['pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'top-banner', 'bottom-banner'].filter(id => positions.includes(id)).join(', ') || 'pip'}. Keep hosts fully visible. Never use backgrounds or half-frame images. Vary positions.`
+      ? `Image position must be one of: ${['top-half', 'bottom-half', 'left-half', 'right-half', 'pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'top-banner', 'bottom-banner'].filter((id) => positions.includes(id)).join(', ') || 'pip'}. Vary the position every line. Never use background or full, because that covers the host. A half-frame or a corner keeps the face visible and the frame interesting.`
       : '',
     `captionPos must be one of: ${CAPTION_POSITIONS.join(', ')}.`,
     `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}.`,
     'Every overlay must contain kind, query and position.',
     'When kind is none, query must be empty.',
     'overlay.effect must be none unless kind is effect.',
-    'Examples: "I visited the Eiffel Tower" -> image, "Eiffel Tower Paris". "I think AI is amazing" -> none. "Yeah" -> none.',
+    'Examples: "The city was on fire that night" -> image, query "city fire night", position a half or a corner, effect warm. "I miss how quiet it was" -> image, query "empty street dusk", effect dim. "Yeah." -> kind none, effect none.',
     'Respect every feature switch. Never activate disabled features or invent unsupported values.',
     'Validate cue count, IDs, order, camera, captions, effects, image frequency and JSON before responding.',
-    'Hosts must always remain the primary visual focus.',
+    'Hosts stay visible. Photos are large enough to feel like a cut, never a full-screen wallpaper.',
     JSON.stringify(lines.map((line, i) => ({
       lineId: line.lineId,
       lane: getLane(line, i),
@@ -665,28 +652,16 @@ async function editPlan(req, res) {
             {
               role: 'system',
               content: [
-                'You are a professional podcast video editor.',
-                'Analyze the actual spoken dialogue and surrounding conversation context.',
+                'You are a podcast video editor who makes attractive, visual cuts.',
                 'Return exactly one JSON object: {"cues":[...]}. No explanations.',
                 'Create exactly one cue per input line. Preserve order and exact lineId.',
-                'Camera: Use the speaker lane. Use -1 only for genuinely shared dialogue.',
-                'Caption: Accurate cleaned spoken dialogue, under 90 characters. Never invent or change meaning.',
-                'Effect: Use none by default. Apply only unmistakable emotional effects from allowed values.',
-                'Never repeat the same non-none effect three times consecutively.',
-                'Images: Only select concrete, explicitly mentioned and visually searchable subjects.',
-                'Abstract concepts, opinions, feelings, greetings and filler must have kind none and query empty.',
-                'Never invent places, objects, people, events or visual subjects.',
-                'Image queries must contain 2-4 specific stock-photo keywords.',
-                'Never use generic or unrelated images.',
-                'Most lines must have no image.',
-                'Never use images on consecutive lines. Maximum one image in every three consecutive lines.',
-                'Hosts must remain fully visible. Images are small corner overlays, PIP or banners, never backgrounds or half-frame visuals.',
-                'Use only the configured camera lanes, allowed effects, caption positions and overlay positions.',
-                'Strictly respect all feature switches. Disabled features must remain disabled.',
-                'Every overlay must contain kind, query and position.',
-                'When overlay.kind is none, overlay.query must be empty.',
-                'Do not add extra properties.',
-                'Validate all line IDs, cue count, order and JSON syntax before responding.',
+                'Camera: Use the speaker lane. Use -1 only when the line is to everyone.',
+                'Caption: The spoken line, cleaned, under 90 characters.',
+                'Effect: Give most lines a look from the allowed list. none only for one-word filler. Change the look as the mood changes.',
+                'Images: Most lines get a photo. Skip only hi, yeah, okay, and thanks.',
+                'Turn each line into 2-4 Pexels words: a place, object, weather, or the picture the feeling looks like.',
+                'Vary the position. Use a half-frame, banner, corner, or pip. Never background and never full, so the host stays visible.',
+                'Do not leave the video flat with empty overlays.',
               ].join('\n'),
             },
             {
@@ -844,85 +819,56 @@ async function editPlan(req, res) {
 
     if (!useVideoEffects) {
       cue.effect = 'none';
-
-      if (cue.overlay.kind === 'effect') {
-        cue.overlay.kind = 'none';
-      }
-
+      if (cue.overlay.kind === 'effect') cue.overlay.kind = 'none';
       cue.overlay.effect = 'none';
+    } else if (!isFillerLine(line.text)) {
+      const mood = moodEffect(line.text);
+      if (cue.effect === 'none') cue.effect = mood || ['vignette', 'warm', 'cool', 'dim'][i % 4];
     }
 
-    // Validate image selection.
-    if (!useAssets) {
+    if (!useAssets || isFillerLine(line.text)) {
       clearPhoto(cue);
-    } else if (
-      cue.overlay.kind === 'image' &&
-      (!lineHasPicture(line.text) || isFillerLine(line.text))
-    ) {
-      clearPhoto(cue);
+    } else if (cue.overlay.kind !== 'image' || !cue.overlay.query) {
+      const query = lyricKeyword(line.text);
+      if (query) {
+        cue.overlay.kind = 'image';
+        cue.overlay.query = query;
+      }
     }
 
-    // IMPORTANT:
-    // Do not automatically generate images when AI chooses none.
-    // The AI decides image relevance; backend only validates it.
-
-    if (cue.overlay.kind !== 'image') {
-      cue.overlay.query = '';
-    }
+    if (cue.overlay.kind !== 'image') cue.overlay.query = '';
 
     return cue;
   });
 
   // Enforce image placement and frequency.
-  const big = new Set([
-    'background',
-    'full',
-    'top-half',
-    'bottom-half',
-    'left-half',
-    'right-half',
-  ]);
-
+  const big = new Set(['background', 'full']);
   const accents = [
-    'pip',
-    'corner-br',
-    'corner-bl',
-    'mini-right',
-    'mini-left',
-    'corner-tr',
-    'top-banner',
-    'bottom-banner',
-    'corner-tl',
-  ].filter(id => positions.includes(id));
-
-  const slots = accents.length
-    ? accents
-    : positions.filter(id => !big.has(id));
-
-  let lastPhoto = -99;
+    'top-half', 'bottom-half', 'left-half', 'right-half',
+    'pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left',
+    'top-banner', 'bottom-banner', 'corner-tr', 'corner-tl',
+  ].filter((id) => positions.includes(id));
+  const slots = accents.length ? accents : positions.filter((id) => !big.has(id));
   let slot = 0;
-
-  cues.forEach((cue, i) => {
+  let lastEffect = '';
+  let effectRun = 0;
+  cues.forEach((cue) => {
+    if (useVideoEffects && cue.effect !== 'none') {
+      if (cue.effect === lastEffect) effectRun += 1;
+      else effectRun = 1;
+      if (effectRun >= 3) {
+        const next = ['vignette', 'warm', 'cool', 'zoom', 'grain'].find((id) => id !== cue.effect);
+        if (next) cue.effect = next;
+        effectRun = 1;
+      }
+      lastEffect = cue.effect;
+    } else {
+      lastEffect = '';
+      effectRun = 0;
+    }
     if (cue.overlay.kind !== 'image') return;
-
-    // Maximum one image in every three consecutive lines.
-    if (i - lastPhoto < 3) {
-      clearPhoto(cue);
-      return;
-    }
-
-    // Only allow supported small overlay positions.
-    if (
-      !cue.overlay.position ||
-      !positions.includes(cue.overlay.position) ||
-      big.has(cue.overlay.position)
-    ) {
-      cue.overlay.position =
-        slots[slot % Math.max(1, slots.length)] || 'pip';
-    }
-
-    slot++;
-    lastPhoto = i;
+    cue.overlay.position = slots[slot % Math.max(1, slots.length)] || 'pip';
+    slot += 1;
   });
 
   // Final camera enforcement.
