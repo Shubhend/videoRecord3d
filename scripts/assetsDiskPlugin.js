@@ -661,7 +661,7 @@ async function editPlan(req, res) {
                 'Images: Most lines get a photo. Skip only hi, yeah, okay, and thanks.',
                 'Turn each line into 2-4 Pexels words: a place, object, weather, or the picture the feeling looks like.',
                 'Vary the position. Use a half-frame, banner, corner, or pip. Never background and never full, so the host stays visible.',
-                'Do not leave the video flat with empty overlays.',
+                'Do not leave the video flat or full with empty overlays.',
               ].join('\n'),
             },
             {
