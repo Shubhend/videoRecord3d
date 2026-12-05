@@ -1314,9 +1314,93 @@ async function referenceFor(laneIndex, base, signal, cache) {
   return await cache.get(laneIndex);
 }
 
+const SPEECH_CACHE_MS = 30 * 60 * 1000;
+const speechMem = new Map();
+
+function speechCacheKey(line) {
+  const voice = scene.lanes[line.lane]?.voice || {};
+  const ref = refBlobs[line.lane];
+  return JSON.stringify({
+    text: line.text.trim(),
+    base: resolveTtsBase(scene.apiBase),
+    lane: line.lane,
+    prompt: voice.prompt || '',
+    promptText: voice.usePromptText ? voice.promptText || '' : '',
+    cfg: voice.cfg,
+    normalize: !!voice.normalize,
+    denoise: !!voice.denoise,
+    clone: !!voice.cloneEnabled,
+    refUrl: voice.cloneEnabled ? voice.refAudioUrl || '' : '',
+    refSize: voice.cloneEnabled && ref?.size ? ref.size : 0,
+  });
+}
+
+function openSpeechDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('podcast-speech-cache', 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('clips')) req.result.createObjectStore('clips');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function readSpeechCache(key) {
+  const mem = speechMem.get(key);
+  if (mem && Date.now() - mem.at < SPEECH_CACHE_MS) return mem;
+  if (mem) speechMem.delete(key);
+  try {
+    const db = await openSpeechDb();
+    const row = await new Promise((resolve, reject) => {
+      const q = db.transaction('clips', 'readonly').objectStore('clips').get(key);
+      q.onsuccess = () => resolve(q.result || null);
+      q.onerror = () => reject(q.error);
+    });
+    db.close();
+    if (!row?.blob || Date.now() - row.at >= SPEECH_CACHE_MS) {
+      if (row) {
+        const drop = await openSpeechDb();
+        drop.transaction('clips', 'readwrite').objectStore('clips').delete(key);
+        drop.close();
+      }
+      return null;
+    }
+    speechMem.set(key, row);
+    return row;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSpeechCache(key, blob, duration) {
+  const row = { at: Date.now(), blob, duration };
+  speechMem.set(key, row);
+  try {
+    const db = await openSpeechDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('clips', 'readwrite');
+      tx.objectStore('clips').put(row, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    /* The in-memory copy still covers this session. */
+  }
+}
+
 async function generateLine(line, signal, cache) {
   const text = line.text.trim();
   if (!text) throw new Error('Line is empty');
+  const hit = await readSpeechCache(speechCacheKey(line));
+  if (hit?.blob) {
+    line.blob = hit.blob;
+    line.duration = hit.duration || (await audioDuration(hit.blob));
+    line.refNote = 'Cached speech · same script, under 30 min';
+    line.queueHint = '';
+    return true;
+  }
   const voice = scene.lanes[line.lane].voice;
   const base = resolveTtsBase(scene.apiBase);
   let refFile = null;
@@ -1363,6 +1447,8 @@ async function generateLine(line, signal, cache) {
   line.queueHint = '';
   line.blob = blob;
   line.duration = await audioDuration(blob);
+  await writeSpeechCache(speechCacheKey(line), blob, line.duration);
+  return false;
 }
 
 /** Generate the given lines strictly one after another. */
@@ -1377,6 +1463,7 @@ async function runGenerate(targets) {
 
   let ok = 0;
   let failed = 0;
+  let cached = 0;
   let cancelled = false;
   for (const line of targets) {
     if (signal.aborted) {
@@ -1389,11 +1476,12 @@ async function runGenerate(targets) {
     patchRow(line);
     updateSummary();
     try {
-      await generateLine(line, signal, cache);
+      const fromCache = await generateLine(line, signal, cache);
       line.status = 'ready';
       ok += 1;
+      if (fromCache) cached += 1;
       if (signal.aborted) break;
-      if (targets.indexOf(line) < targets.length - 1) await sleep(2000);
+      if (!fromCache && targets.indexOf(line) < targets.length - 1) await sleep(2000);
     } catch (err) {
       if (signal.aborted) {
         Object.assign(line, prev);
@@ -1416,6 +1504,7 @@ async function runGenerate(targets) {
   lines.forEach((l) => patchRow(l));
   if (cancelled) setStatus('Cancelled.', `${ok} generated before cancel`, 'warn');
   else if (failed) setStatus('Generation finished:', `${ok} ready, ${failed} failed (use Retry failed)`, 'err');
+  else if (cached) setStatus('Generation finished:', `${ok} ready · ${cached} reused from the last 30 minutes`, 'ok');
   else setStatus('Generation finished:', `${ok} line${ok === 1 ? '' : 's'} ready — press Play all`, 'ok');
 }
 
