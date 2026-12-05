@@ -597,7 +597,7 @@ async function editPlan(req, res) {
       ? 'Camera: Use the speaker lane so that person fills the frame. Use -1 only when the line is clearly to everyone.'
       : 'Camera: Always use -1.',
     useCaptions
-      ? 'Caption: The spoken line, cleaned, under 90 characters. captionPos is bottom-center, or lower-third when a photo sits on the bottom.'
+      ? 'Caption: a short lower-third, 4 to 8 words, sentence case, no quotes. captionPos is bottom-center. If the photo is on the bottom, use top-center so the words never sit on the photo.'
       : 'Caption: Always return an empty string.',
     useVideoEffects
       ? `Effect: one of ${EFFECTS.join(', ')}. Give most lines a look. none only for a one-word filler (yeah, okay, hi). warm = sun, fire, love, energy. cool = night, rain, tech, calm. dim = sad or serious. flash = a hit or a reveal. zoom = the important phrase. vignette = focus on the host. grain = memory or story. Change the effect as the mood changes. Do not use the same effect on three lines in a row.`
@@ -656,7 +656,7 @@ async function editPlan(req, res) {
                 'Return exactly one JSON object: {"cues":[...]}. No explanations.',
                 'Create exactly one cue per input line. Preserve order and exact lineId.',
                 'Camera: Use the speaker lane. Use -1 only when the line is to everyone.',
-                'Caption: The spoken line, cleaned, under 90 characters.',
+                'Caption: a short lower-third, 4 to 8 words. Never place the words on the photo.',
                 'Effect: Give most lines a look from the allowed list. none only for one-word filler. Change the look as the mood changes.',
                 'Images: Most lines get a photo. Skip only hi, yeah, okay, and thanks.',
                 'Turn each line into 2-4 Pexels words: a place, object, weather, or the picture the feeling looks like.',
@@ -866,9 +866,16 @@ async function editPlan(req, res) {
       lastEffect = '';
       effectRun = 0;
     }
-    if (cue.overlay.kind !== 'image') return;
+    if (cue.overlay.kind !== 'image') {
+      if (useCaptions && cue.caption) cue.captionPos = 'bottom-center';
+      return;
+    }
     cue.overlay.position = slots[slot % Math.max(1, slots.length)] || 'pip';
     slot += 1;
+    if (useCaptions && cue.caption) {
+      const onBottom = ['bottom-half', 'bottom-banner', 'corner-bl', 'corner-br', 'pip'].includes(cue.overlay.position);
+      cue.captionPos = onBottom ? 'top-center' : 'bottom-center';
+    }
   });
 
   // Final camera enforcement.
@@ -927,9 +934,11 @@ async function editAssets(url, res) {
   if (!found.photos.length && orientation) found = await load('');
   const photos = found.photos;
   const words = query.toLowerCase().split(/\s+/).filter((word) => word.length > 2);
-  let photo = photos[0] || null;
+  const hasType = (item) => /\b(text|typography|lettering|quote|wording|caption|headline|title)\b/i.test(String(item?.alt || ''));
+  const pool = photos.some((item) => !hasType(item)) ? photos.filter((item) => !hasType(item)) : photos;
+  let photo = pool[0] || null;
   let best = -1;
-  photos.forEach((item) => {
+  pool.forEach((item) => {
     const alt = String(item?.alt || '').toLowerCase();
     const score = words.reduce((n, word) => n + (alt.includes(word) ? 1 : 0), 0);
     if (score > best) {
