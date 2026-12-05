@@ -544,111 +544,282 @@ function readModelText(message) {
   return withCues || chunks.find((text) => text.includes('{')) || '';
 }
 
+
 async function editPlan(req, res) {
   const { groq } = editKeys();
+
   if (!groq) {
     sendJson(res, 400, { error: 'GROQ_API_KEY is not set' });
     return;
   }
+
   const buf = await readBody(req);
   let body = {};
+
   try {
     body = JSON.parse(buf.toString('utf8') || '{}');
   } catch {
     sendJson(res, 400, { error: 'Invalid JSON' });
     return;
   }
+
   const device = String(body.device || 'desktop');
   const laneCount = Math.max(1, Math.min(4, Number(body.laneCount) || 1));
   const positions = overlaysForDevice(device);
   const lines = Array.isArray(body.lines) ? body.lines : [];
-  const opt = body.options && typeof body.options === 'object' ? body.options : {};
+
+  if (!lines.length) {
+    sendJson(res, 200, { cues: [] });
+    return;
+  }
+
+  const opt = body.options && typeof body.options === 'object'
+    ? body.options
+    : {};
+
   const useCaptions = opt.captions !== false;
   const useAssets = opt.assets !== false;
   const useVideoEffects = opt.videoEffects !== false;
   const useCamera = opt.camera !== false;
+
+  // Normalize speaker lanes.
+  const getLane = (line, i) => {
+    const value = Number(line.lane);
+
+    return Number.isInteger(value) && value >= 0 && value < laneCount
+      ? value
+      : i % laneCount;
+  };
+
+  // Build AI prompt.
   const prompt = [
-    'Return JSON {"cues":[...]} only. One cue per line, same order. Copy each lineId.',
-    'This is a podcast. The host stays fully visible. A photo is a small accent, never a wallpaper.',
-    'Most lines have no photo. A photo only when the line names a real place, object, or weather a camera can shoot. Feelings, opinions, and greetings get no photo.',
-    'At most one photo every three lines. Never two photos in a row.',
-    `device: ${device}. Speakers are lane 0 to ${laneCount - 1}. Each line has "lane", the speaker index.`,
+    'You are an expert podcast video editor. Analyze the meaning of each spoken line using the surrounding conversation.',
+    'Return exactly one valid JSON object: {"cues":[...]}. No explanations or Markdown.',
+    'Generate exactly one cue per input line, in original order. Copy lineId exactly.',
+    `Device: ${device}. Available speaker lanes: 0 to ${laneCount - 1}. Each line contains its speaker lane.`,
     useCamera
-      ? 'camera is that line\'s lane number, so the speaker fills the frame. Use -1 only when the line talks to everyone at once.'
-      : 'camera must be -1 on every line.',
+      ? 'Camera: Use the actual speaker lane. Use -1 only for genuinely shared group dialogue. Never guess.'
+      : 'Camera: Always use -1.',
     useCaptions
-      ? 'caption is the spoken line, cleaned, under 90 characters. captionPos is bottom-center.'
-      : 'caption must be "" on every line.',
+      ? `Caption: Clean transcription errors and punctuation without changing meaning. Keep under 90 characters. Never invent words. captionPos must be bottom-center.`
+      : 'Caption: Always return an empty string.',
     useVideoEffects
-      ? `effect is one of: ${EFFECTS.join(', ')}. none is the normal choice. Add one only when the mood is obvious. warm = sun, fire, love. cool = night, rain, cold. dim = sad or quiet. flash = one sudden hit. zoom = one important phrase. vignette = a close moment. grain = a memory. Do not repeat one effect three times in a row.`
-      : 'effect must be "none". overlay.kind must not be "effect".',
+      ? `Effect: Allowed values: ${EFFECTS.join(', ')}. Use none by default. Apply an effect only when the emotional tone is unmistakable. Never repeat the same non-none effect three times consecutively.`
+      : 'Effect: Always none.',
     useAssets
-      ? `overlay.kind is "image" only for a concrete picture, otherwise "none" and query "". overlay.query is 2-4 Pexels words for that picture, not the whole sentence. overlay.position must be one of: ${['pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'top-banner', 'bottom-banner'].filter((id) => positions.includes(id)).join(', ') || 'pip'}. Never use background, full, or a half-frame. Vary the position. The face must stay clear.`
-      : 'overlay.kind must not be "image". overlay.query must be "".',
+      ? 'Images: Use kind image only when the spoken words explicitly identify a concrete, visually searchable subject, such as a named place, object, product, animal, vehicle, activity or weather.'
+      : 'Images: Always use kind none and query empty.',
+    useAssets
+      ? 'Do not use images for abstract ideas, opinions, emotions, greetings, filler or general statements. Understand the complete dialogue before selecting an image. Never invent subjects or choose generic unrelated photos.'
+      : '',
+    useAssets
+      ? 'Image query: Use 2-4 specific Pexels stock-photo keywords describing the actual subject, not the entire sentence.'
+      : '',
+    useAssets
+      ? 'Image frequency: Most lines should have no image. Never use images on consecutive lines. Maximum one image in every three consecutive lines.'
+      : '',
+    useAssets
+      ? `Image position must be one of: ${['pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'top-banner', 'bottom-banner'].filter(id => positions.includes(id)).join(', ') || 'pip'}. Keep hosts fully visible. Never use backgrounds or half-frame images. Vary positions.`
+      : '',
     `captionPos must be one of: ${CAPTION_POSITIONS.join(', ')}.`,
-    `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}. overlay.effect is "none" unless kind is "effect".`,
-    'Example. "The city was on fire" -> kind image, query "city fire night", position pip. "I think you are right" -> kind none, query "". "Yeah." -> kind none.',
+    `overlay.kind must be one of: ${OVERLAY_KINDS.join(', ')}.`,
+    'Every overlay must contain kind, query and position.',
+    'When kind is none, query must be empty.',
+    'overlay.effect must be none unless kind is effect.',
+    'Examples: "I visited the Eiffel Tower" -> image, "Eiffel Tower Paris". "I think AI is amazing" -> none. "Yeah" -> none.',
+    'Respect every feature switch. Never activate disabled features or invent unsupported values.',
+    'Validate cue count, IDs, order, camera, captions, effects, image frequency and JSON before responding.',
+    'Hosts must always remain the primary visual focus.',
     JSON.stringify(lines.map((line, i) => ({
       lineId: line.lineId,
-      lane: Number.isFinite(Number(line.lane)) ? Number(line.lane) : i % laneCount,
+      lane: getLane(line, i),
       character: line.character,
       text: line.text,
     }))),
-  ].join('\n');
-  const models = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
+  ].filter(Boolean).join('\n');
+
+  // Groq models with fallback.
+  const models = [
+    'openai/gpt-oss-120b',
+  ];
+
   let data = {};
   let lastError = 'Groq failed';
+
   for (const model of models) {
-    const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${groq}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        temperature: 0.4,
-        reasoning_effort: model.startsWith('openai/gpt-oss') ? 'low' : undefined,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: 'You cut podcast videos. Keep the host visible. Most lines have no photo. A photo is a small corner or banner, only when the line names a real picture. Reply with JSON only.' },
-          { role: 'user', content: prompt },
-        ],
-      }),
-    });
+    const resp = await fetch(
+      'https://api.groq.com/openai/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groq}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 1,
+          max_completion_tokens: 2048,
+          reasoning_effort: "medium",
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content: [
+                'You are a professional podcast video editor.',
+                'Analyze the actual spoken dialogue and surrounding conversation context.',
+                'Return exactly one JSON object: {"cues":[...]}. No explanations.',
+                'Create exactly one cue per input line. Preserve order and exact lineId.',
+                'Camera: Use the speaker lane. Use -1 only for genuinely shared dialogue.',
+                'Caption: Accurate cleaned spoken dialogue, under 90 characters. Never invent or change meaning.',
+                'Effect: Use none by default. Apply only unmistakable emotional effects from allowed values.',
+                'Never repeat the same non-none effect three times consecutively.',
+                'Images: Only select concrete, explicitly mentioned and visually searchable subjects.',
+                'Abstract concepts, opinions, feelings, greetings and filler must have kind none and query empty.',
+                'Never invent places, objects, people, events or visual subjects.',
+                'Image queries must contain 2-4 specific stock-photo keywords.',
+                'Never use generic or unrelated images.',
+                'Most lines must have no image.',
+                'Never use images on consecutive lines. Maximum one image in every three consecutive lines.',
+                'Hosts must remain fully visible. Images are small corner overlays, PIP or banners, never backgrounds or half-frame visuals.',
+                'Use only the configured camera lanes, allowed effects, caption positions and overlay positions.',
+                'Strictly respect all feature switches. Disabled features must remain disabled.',
+                'Every overlay must contain kind, query and position.',
+                'When overlay.kind is none, overlay.query must be empty.',
+                'Do not add extra properties.',
+                'Validate all line IDs, cue count, order and JSON syntax before responding.',
+              ].join('\n'),
+            },
+            {
+              role: 'user',
+              content: prompt,
+            },
+          ],
+        }),
+      }
+    );
+
+
+    console.log("prompt", prompt);
+
     data = await resp.json().catch(() => ({}));
+
+    console.log(JSON.stringify(data, null, 2));
+
     if (resp.ok) break;
+
     lastError = data?.error?.message || `Groq failed (${resp.status})`;
-    const missing = /does not exist|not have access|decommissioned|model_not_found|model .* not found/i.test(lastError);
+
+    const missing =
+      /does not exist|not have access|decommissioned|model_not_found|model .* not found/i.test(lastError);
+
     if (!missing || model === models[models.length - 1]) {
       sendJson(res, 502, { error: lastError });
       return;
     }
   }
+
+  // Parse AI response.
   const content = readModelText(data?.choices?.[0]?.message);
+
   let parsed = {};
+
   try {
     const start = content.indexOf('{');
     const end = content.lastIndexOf('}');
-    parsed = JSON.parse(start >= 0 ? content.slice(start, end + 1) : content);
+
+    if (start < 0 || end < start) {
+      throw new Error('Missing JSON object');
+    }
+
+    parsed = JSON.parse(content.slice(start, end + 1));
   } catch {
-    sendJson(res, 502, { error: 'Groq did not return JSON' });
+    sendJson(res, 502, { error: 'Groq did not return valid JSON' });
     return;
   }
-  const rawCues = Array.isArray(parsed.cues) ? parsed.cues : [];
-  const byId = new Map(rawCues.filter((cue) => cue?.lineId).map((cue) => [String(cue.lineId), cue]));
-  const kindAlias = { photo: 'image', asset: 'image', pexels: 'image', picture: 'image', stock: 'image' };
+
+  if (!Array.isArray(parsed.cues)) {
+    sendJson(res, 502, { error: 'Groq response is missing cues array' });
+    return;
+  }
+
+  const rawCues = parsed.cues;
+
+  const byId = new Map(
+    rawCues
+      .filter(cue => cue?.lineId !== undefined && cue?.lineId !== null)
+      .map(cue => [String(cue.lineId), cue])
+  );
+
+  const kindAlias = {
+    photo: 'image',
+    asset: 'image',
+    pexels: 'image',
+    picture: 'image',
+    stock: 'image',
+  };
+
+  // Match cues to original input lines.
   const cues = lines.map((line, i) => {
-    const raw = byId.get(String(line.lineId)) || rawCues[i] || {};
-    const lane = Number.isFinite(Number(line.lane)) ? Number(line.lane) : i % laneCount;
-    let camera = raw.camera;
-    if (typeof camera === 'string' && /split|both|all|keep/i.test(camera)) camera = -1;
-    const kindRaw = String(raw?.overlay?.kind || raw?.kind || '').trim().toLowerCase();
-    const query = String(raw?.overlay?.query || raw?.keyword || raw?.query || '').trim();
+    const matchingCue = byId.get(String(line.lineId));
+
+    const positionalCue = rawCues[i];
+
+    const raw = matchingCue ||
+      (
+        positionalCue?.lineId == null ||
+        String(positionalCue.lineId) === String(line.lineId)
+          ? positionalCue || {}
+          : {}
+      );
+
+    const lane = getLane(line, i);
+
+    // Camera validation.
+    let rawCamera = raw.camera;
+
+    if (
+      typeof rawCamera === 'string' &&
+      /split|both|all|keep/i.test(rawCamera)
+    ) {
+      rawCamera = -1;
+    }
+
+    const cameraNumber = Number(rawCamera);
+
+    const validCamera =
+      rawCamera === -1 ||
+      rawCamera === '-1' ||
+      (
+        Number.isInteger(cameraNumber) &&
+        cameraNumber >= 0 &&
+        cameraNumber < laneCount
+      );
+
+    const camera = validCamera
+      ? cameraNumber
+      : lane;
+
+    // Overlay normalization.
+    const kindRaw = String(
+      raw?.overlay?.kind || raw?.kind || ''
+    ).trim().toLowerCase();
+
+    const query = String(
+      raw?.overlay?.query ||
+      raw?.keyword ||
+      raw?.query ||
+      ''
+    ).trim();
+
     const cue = sanitizeCue(
       {
         ...raw,
         lineId: line.lineId,
         camera,
-        caption: useCaptions ? (raw?.caption || line.text) : '',
-        effect: String(raw?.effect || '').toLowerCase(),
+        caption: useCaptions
+          ? (raw?.caption || line.text || '')
+          : '',
+        effect: String(raw?.effect || 'none').toLowerCase(),
         overlay: {
           ...(raw.overlay || {}),
           kind: kindAlias[kindRaw] || kindRaw,
@@ -658,56 +829,124 @@ async function editPlan(req, res) {
       device,
       laneCount
     );
-    if (!useCaptions) cue.caption = '';
-    if (!useCamera) cue.camera = -1;
-    else if (cue.camera < 0) cue.camera = Math.min(lane, laneCount - 1);
+
+    // Enforce feature switches.
+    if (!useCaptions) {
+      cue.caption = '';
+    }
+
+    if (!useCamera) {
+      cue.camera = -1;
+    } else {
+      // Preserve shared camera assignment.
+      cue.camera = validCamera ? camera : lane;
+    }
+
     if (!useVideoEffects) {
       cue.effect = 'none';
-      if (cue.overlay.kind === 'effect') cue.overlay.kind = 'none';
-    } else if (cue.effect === 'none') {
-      const mood = moodEffect(line.text);
-      if (mood) cue.effect = mood;
-    }
-    if (!useAssets) {
-      if (cue.overlay.kind === 'image') clearPhoto(cue);
-    } else if (cue.overlay.kind === 'image' && (!lineHasPicture(line.text) || isFillerLine(line.text))) {
-      clearPhoto(cue);
-    } else if (useAssets && cue.overlay.kind !== 'image' && lineHasPicture(line.text) && !isFillerLine(line.text)) {
-      const query = lyricKeyword(line.text);
-      if (query) {
-        cue.overlay.kind = 'image';
-        cue.overlay.query = query;
+
+      if (cue.overlay.kind === 'effect') {
+        cue.overlay.kind = 'none';
       }
+
+      cue.overlay.effect = 'none';
     }
-    if (cue.overlay.kind !== 'image') cue.overlay.query = '';
+
+    // Validate image selection.
+    if (!useAssets) {
+      clearPhoto(cue);
+    } else if (
+      cue.overlay.kind === 'image' &&
+      (!lineHasPicture(line.text) || isFillerLine(line.text))
+    ) {
+      clearPhoto(cue);
+    }
+
+    // IMPORTANT:
+    // Do not automatically generate images when AI chooses none.
+    // The AI decides image relevance; backend only validates it.
+
+    if (cue.overlay.kind !== 'image') {
+      cue.overlay.query = '';
+    }
+
     return cue;
   });
-  const big = new Set(['background', 'full', 'top-half', 'bottom-half', 'left-half', 'right-half']);
-  const accents = ['pip', 'corner-br', 'corner-bl', 'mini-right', 'mini-left', 'corner-tr', 'top-banner', 'bottom-banner', 'corner-tl']
-    .filter((id) => positions.includes(id));
-  const slots = accents.length ? accents : positions.filter((id) => !big.has(id));
+
+  // Enforce image placement and frequency.
+  const big = new Set([
+    'background',
+    'full',
+    'top-half',
+    'bottom-half',
+    'left-half',
+    'right-half',
+  ]);
+
+  const accents = [
+    'pip',
+    'corner-br',
+    'corner-bl',
+    'mini-right',
+    'mini-left',
+    'corner-tr',
+    'top-banner',
+    'bottom-banner',
+    'corner-tl',
+  ].filter(id => positions.includes(id));
+
+  const slots = accents.length
+    ? accents
+    : positions.filter(id => !big.has(id));
+
   let lastPhoto = -99;
   let slot = 0;
+
   cues.forEach((cue, i) => {
     if (cue.overlay.kind !== 'image') return;
+
+    // Maximum one image in every three consecutive lines.
     if (i - lastPhoto < 3) {
       clearPhoto(cue);
       return;
     }
-    if (!cue.overlay.position || big.has(cue.overlay.position)) {
-      cue.overlay.position = slots[slot % Math.max(1, slots.length)] || 'pip';
+
+    // Only allow supported small overlay positions.
+    if (
+      !cue.overlay.position ||
+      !positions.includes(cue.overlay.position) ||
+      big.has(cue.overlay.position)
+    ) {
+      cue.overlay.position =
+        slots[slot % Math.max(1, slots.length)] || 'pip';
     }
-    slot += 1;
+
+    slot++;
     lastPhoto = i;
   });
-  if (useCamera && cues.every((cue) => cue.camera < 0)) {
-    cues.forEach((cue, i) => {
-      const lane = Number.isFinite(Number(lines[i]?.lane)) ? Number(lines[i].lane) : i % laneCount;
-      cue.camera = Math.min(Math.max(0, lane), laneCount - 1);
-    });
-  }
+
+  // Final camera enforcement.
+  cues.forEach((cue, i) => {
+    if (!useCamera) {
+      cue.camera = -1;
+      return;
+    }
+
+    const camera = Number(cue.camera);
+
+    if (
+      camera !== -1 &&
+      (!Number.isInteger(camera) ||
+        camera < 0 ||
+        camera >= laneCount)
+    ) {
+      cue.camera = getLane(lines[i], i);
+    }
+  });
+
   sendJson(res, 200, { cues });
 }
+
 
 async function editAssets(url, res) {
   const { pexels } = editKeys();
