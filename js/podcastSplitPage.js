@@ -32,6 +32,7 @@ import {
   overlaysForDevice,
   paintEditOverlays,
   presentCue,
+  resolveEditDevice,
   sanitizeCue,
   syncCues,
 } from './podcastSplitEditCatalog.js';
@@ -1552,6 +1553,8 @@ async function runGenerate(targets) {
 
 let editOpen = false;
 let previewOn = false;
+/** Set when a job link names a device, so export uses it even with editing off. */
+let useJobDevice = false;
 const liveShot = { device: 'desktop', cue: null, image: null, t0: 0 };
 const editImages = new Map();
 
@@ -1559,14 +1562,20 @@ function optionList(ids, selected) {
   return ids.map((id) => `<option value="${esc(id)}"${id === selected ? ' selected' : ''}>${esc(id)}</option>`).join('');
 }
 
+function frameDevice() {
+  if (editOpen || useJobDevice) return scene.edit?.device || 'desktop';
+  return '';
+}
+
 function applyDeviceFrame() {
-  if (!editOpen) {
+  const device = frameDevice();
+  if (!device) {
     stageEl.style.aspectRatio = '';
     stageEl.style.width = '';
     stageEl.style.height = '';
     stageEl.style.maxWidth = '';
   } else {
-    const { w, h } = deviceSize(scene.edit.device);
+    const { w, h } = deviceSize(device);
     stageEl.style.aspectRatio = `${w} / ${h}`;
     stageEl.style.height = '100%';
     stageEl.style.width = 'auto';
@@ -1965,7 +1974,16 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
       format: exportFormat === 'webm' ? 'webm' : 'mp4',
       quality: exportQuality === 'high' ? 'high' : 'standard',
     });
-    stageRecorder._editShot = () => (editOpen && liveShot.cue ? { ...liveShot, cue: shownCue(liveShot.cue) } : null);
+    stageRecorder._editShot = () => {
+      const device = frameDevice();
+      if (!device && !(editOpen && liveShot.cue)) return null;
+      return {
+        device: device || scene.edit?.device || 'desktop',
+        cue: editOpen && liveShot.cue ? shownCue(liveShot.cue) : null,
+        image: editOpen ? liveShot.image : null,
+        t0: liveShot.t0,
+      };
+    };
     try {
       await stageRecorder.start({ stageEl, laneViews, cols: layout.cols });
     } catch (err) {
@@ -2563,7 +2581,7 @@ function readAutoJob() {
     script,
     editMode: raw?.edit_mode === true || raw?.edit_mode === 'true',
     webhook: String(raw?.webhook || '').trim(),
-    device: EDIT_DEVICES[raw?.device] ? raw.device : '',
+    device: resolveEditDevice(raw?.device || raw?.edit_device || raw?.export_device),
   };
 }
 
@@ -2837,6 +2855,15 @@ async function runAutoJob() {
   });
   setStatus('Job:', job.jobId ? `Starting ${job.jobId}` : 'Starting', 'warn');
   jobLog('layout', String(job.count));
+  if (job.device) {
+    scene.edit.device = job.device;
+    liveShot.device = job.device;
+    useJobDevice = true;
+    const deviceEl = $('edit-device');
+    if (deviceEl) deviceEl.value = job.device;
+    applyDeviceFrame();
+    jobLog('device', job.device);
+  }
   await applyCount(job.count);
   await refreshPresetSelects();
   for (let i = 0; i < job.characters.length; i++) {
@@ -2875,7 +2902,7 @@ async function runAutoJob() {
   if (failed.length) throw new Error(`${failed.length} speech line${failed.length === 1 ? '' : 's'} failed`);
   jobLog('speech done', `${spoken.length} lines`);
   if (job.editMode) {
-    if (job.device) scene.edit.device = job.device;
+    scene.edit.device = job.device || scene.edit.device;
     scene.edit.options = { captions: true, assets: true, videoEffects: true, camera: true };
     setEditOpen(true);
     setStatus('Job:', 'Planning the edit…', 'warn');
@@ -2888,7 +2915,7 @@ async function runAutoJob() {
   }
   if (job.jobId) scene.videoName = `podcast-${job.jobId}`;
   setStatus('Job:', 'Exporting high quality…', 'warn');
-  jobLog('export', 'high quality webm');
+  jobLog('export', job.device || scene.edit.device || 'stage', 'high quality webm');
   const queue = lines.map((_, i) => i).filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
   const blob = await playSequence(queue, { exportRecord: true, exportFormat: 'webm', exportQuality: 'high' });
   if (!blob) throw new Error('Export did not produce a video');

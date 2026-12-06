@@ -49,6 +49,33 @@ export function deviceSize(device) {
   return EDIT_DEVICES[device] || EDIT_DEVICES.desktop;
 }
 
+const DEVICE_ALIASES = {
+  mobile: 'phone',
+  portrait: 'phone',
+  vertical: 'phone',
+  landscape: 'phone-landscape',
+  '2k': 'desktop-2k',
+  hd: 'desktop',
+};
+
+/** Job links may send a device id, a label, or "1080x1920". Unknown values return "". */
+export function resolveEditDevice(value) {
+  const key = String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s]+/g, '-')
+    .replace(/×/g, 'x');
+  if (!key) return '';
+  if (EDIT_DEVICES[key]) return key;
+  if (DEVICE_ALIASES[key]) return DEVICE_ALIASES[key];
+  const size = key.match(/^(\d+)x(\d+)$/);
+  if (!size) return '';
+  const w = Number(size[1]);
+  const h = Number(size[2]);
+  const hit = Object.entries(EDIT_DEVICES).find(([, box]) => box.w === w && box.h === h);
+  return hit ? hit[0] : '';
+}
+
 export function overlaysForDevice(device) {
   if (PORTRAIT.has(device)) return OVERLAY_POSITIONS.filter((id) => !NO_SIDE_HALF.has(id));
   return OVERLAY_POSITIONS.filter((id) => !NO_HALF.has(id));

@@ -1147,20 +1147,31 @@ export class PodcastLane {
     const deg = Math.PI / 180;
     const followHub = !!(this.hub && this._follow() && this.hub.hasFace());
     if (!this.hub && this._onFace) {
-      // The anchor matrix already scales by the face width. Divide so posY -13 stays on that face.
-      // Head is pinned to the pivot and sized to the face — the same fit that makes Manual mode visible.
+      // X/Y stay on the face. Z moves along the camera depth axis by the same step.
+      // The face's own Z points out of the head, so using it makes Pos Z look like Scale.
       const unit = this._faceAnchorUnit();
-      this.modelPivot.position.set(
-        (Number(p.posX) || 0) / unit,
-        (Number(p.posY) || 0) / unit,
-        (Number(p.posZ) || 0) / unit
-      );
+      const x = (Number(p.posX) || 0) / unit;
+      const y = (Number(p.posY) || 0) / unit;
+      const z = (Number(p.posZ) || 0) / unit;
+      this.modelPivot.position.set(x, y, 0);
       this.modelPivot.rotation.set(
         (Number(p.rotX) || 0) * deg,
         (Number(p.rotY) || 0) * deg,
         (Number(p.rotZ) || 0) * deg
       );
       this.modelPivot.scale.set(1, 1, 1);
+      const parent = this.modelPivot.parent;
+      const cam = this.camera;
+      if (parent && cam && z !== 0) {
+        cam.updateWorldMatrix(true, false);
+        parent.updateWorldMatrix(true, false);
+        // Camera looks down its −Z, so +Z in camera space is back toward the viewer.
+        this._camPos.set(0, 0, 1).transformDirection(cam.matrixWorld);
+        parent.getWorldQuaternion(this._camQuat);
+        this._camQuat.invert();
+        this._camPos.applyQuaternion(this._camQuat);
+        this.modelPivot.position.addScaledVector(this._camPos, z);
+      }
       const root = this._modelRoot();
       if (root) {
         const fit = this._trackedFit > 0 ? this._trackedFit : 1;
@@ -1176,13 +1187,12 @@ export class PodcastLane {
       this.modelPivot.position.set(p.posX, p.posY, p.posZ);
       this.modelPivot.rotation.set(p.rotX * deg, p.rotY * deg, p.rotZ * deg);
     } else {
-      // Manual mode and per-panel tracking share this frame. Sliders move/zoom exactly as in Manual mode;
-      // while a face is tracked its on-screen position and rotation are added on top.
+      // Same slider step as X/Y. Positive Pos Z moves the model toward the camera; Scale is unchanged.
       const u = HUB_PLACEMENT_UNIT;
       this.modelPivot.position.set(
         (Number(p.posX) || 0) * u * 2.8,
         (Number(p.posY) || 0) * u,
-        -(HUB_OVERLAY_DEPTH - (Number(p.posZ) || 0) * u * 8)
+        -HUB_OVERLAY_DEPTH + (Number(p.posZ) || 0) * u * 2.8
       );
       if (!this.hub && this._faceNudgeActive) this.modelPivot.position.add(this._faceNudge);
       // Upright like Manual mode. The tracker's rotation is applied only when followRotation is on and the
