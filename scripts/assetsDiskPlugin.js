@@ -44,6 +44,7 @@ const DATA_ALLOW = new Set([
   'cameras',
   'selection',
   'record',
+  'podcast-characters',
 ]);
 
 function sendJson(res, status, body) {
@@ -159,12 +160,14 @@ async function ensureDirs() {
       'utf8'
     );
   }
-  for (const name of ['settings', 'presets', 'background', 'cameras', 'selection', 'record']) {
+  for (const name of ['settings', 'presets', 'background', 'cameras', 'selection', 'record', 'podcast-characters']) {
     const p = path.join(DATA_DIR, `${name}.json`);
     if (!fs.existsSync(p)) {
       const empty =
         name === 'presets'
           ? { presets: [], lastPresetId: '' }
+          : name === 'podcast-characters'
+            ? { presets: [] }
           : name === 'cameras'
             ? { cameras: [] }
             : name === 'background'

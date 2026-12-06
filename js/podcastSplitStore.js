@@ -1,9 +1,12 @@
 /**
- * Podcast split: saved character presets and scene configurations.
- * Own IndexedDB (separate from the shared `edge_ai_models` DB) so no schema bump is needed there.
+ * Podcast split: character presets live in public/assets/data/podcast-characters.json
+ * so any browser on this server can load them. Scene configurations stay in IndexedDB.
  * Autosave of the working state + last-used ids live in localStorage.
  */
+import { fetchData, putData } from './assetsClient.js';
 import { normalizeLaneSettings, normalizeScene } from './podcastSplitConfig.js';
+
+const PRESET_FILE = 'podcast-characters';
 
 const DB_NAME = 'podcast_split_db';
 const DB_VERSION = 1;
@@ -64,13 +67,106 @@ export function normalizePresetRecord(raw) {
   };
 }
 
-export async function listCharacterPresets() {
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function encodeRefAudio(blob, name) {
+  if (!(blob instanceof Blob) || !blob.size) return null;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return {
+    name: cleanName(name, 'reference.wav'),
+    type: blob.type || 'audio/wav',
+    base64: bytesToBase64(bytes),
+  };
+}
+
+function decodeRefAudio(ref) {
+  if (!ref?.base64) return null;
+  try {
+    const binary = atob(ref.base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: ref.type || 'audio/wav' });
+  } catch {
+    return null;
+  }
+}
+
+async function readPresetRows() {
+  let data = null;
+  try {
+    data = await fetchData(PRESET_FILE);
+  } catch {
+    try {
+      const res = await fetch(`./assets/data/${PRESET_FILE}.json`, { cache: 'no-store' });
+      if (res.ok) data = await res.json();
+    } catch {
+      data = null;
+    }
+  }
+  return Array.isArray(data?.presets) ? data.presets : [];
+}
+
+async function writePresetRows(presets) {
+  await putData(PRESET_FILE, { presets });
+}
+
+async function listBrowserPresets() {
   try {
     const db = await openDB();
     const store = db.transaction(PRESET_STORE, 'readonly').objectStore(PRESET_STORE);
     const rows = (await reqToPromise(store.getAll())) || [];
-    return rows.map(normalizePresetRecord).sort((a, b) => a.name.localeCompare(b.name));
+    return rows.map(normalizePresetRecord);
   } catch {
+    return [];
+  }
+}
+
+async function hydratePreset(raw) {
+  const preset = normalizePresetRecord(raw);
+  if (!preset.refBlob) preset.refBlob = decodeRefAudio(raw?.refAudio);
+  return preset;
+}
+
+async function toDiskPreset(preset, refBlob) {
+  const now = Date.now();
+  const blob = refBlob instanceof Blob ? refBlob : preset?.refBlob;
+  return {
+    id: String(preset?.id || newId('char')),
+    name: cleanName(preset?.name, 'Untitled'),
+    settings: normalizeLaneSettings(preset?.settings, 0),
+    refAudio: await encodeRefAudio(blob, preset?.settings?.voice?.refName || preset?.refAudio?.name),
+    createdAt: preset?.createdAt ?? now,
+    updatedAt: preset?.updatedAt ?? now,
+  };
+}
+
+export async function listCharacterPresets() {
+  try {
+    let rows = await readPresetRows();
+    if (!rows.length) {
+      const local = await listBrowserPresets();
+      if (local.length) {
+        rows = [];
+        for (const preset of local) rows.push(await toDiskPreset(preset, preset.refBlob));
+        try {
+          await writePresetRows(rows);
+        } catch (err) {
+          console.warn('[podcast-characters] could not copy browser presets to disk', err);
+        }
+      }
+    }
+    const presets = [];
+    for (const row of rows) presets.push(await hydratePreset(row));
+    return presets.sort((a, b) => a.name.localeCompare(b.name));
+  } catch (err) {
+    console.warn('[podcast-characters] list failed', err);
     return [];
   }
 }
@@ -78,43 +174,41 @@ export async function listCharacterPresets() {
 export async function getCharacterPreset(id) {
   if (!id) return null;
   try {
-    const db = await openDB();
-    const store = db.transaction(PRESET_STORE, 'readonly').objectStore(PRESET_STORE);
-    const row = await reqToPromise(store.get(id));
-    return row ? normalizePresetRecord(row) : null;
+    const row = (await readPresetRows()).find((item) => item.id === id);
+    return row ? hydratePreset(row) : null;
   } catch {
     return null;
   }
 }
 
-/** Create (no id) or update (id) a character preset. */
+/** Create (no id) or update (id) a character preset on disk. */
 export async function saveCharacterPreset({ id, name, settings, refBlob }) {
-  const existing = id ? await getCharacterPreset(id) : null;
+  const rows = await readPresetRows();
+  const existing = id ? rows.find((item) => item.id === id) : null;
   const now = Date.now();
-  const record = normalizePresetRecord({
+  const record = {
     id: existing?.id ?? newId('char'),
     name: cleanName(name, existing?.name ?? `Character ${new Date(now).toLocaleString()}`),
-    settings,
-    refBlob: refBlob ?? null,
+    settings: normalizeLaneSettings(settings, 0),
+    refAudio: await encodeRefAudio(refBlob, settings?.voice?.refName),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
-  });
-  const db = await openDB();
-  await reqToPromise(db.transaction(PRESET_STORE, 'readwrite').objectStore(PRESET_STORE).put(record));
+  };
+  if (!record.refAudio && existing?.refAudio) record.refAudio = existing.refAudio;
+  const next = existing
+    ? rows.map((item) => (item.id === record.id ? record : item))
+    : rows.concat(record);
+  await writePresetRows(next);
   setLastPresetId(record.id);
-  return record;
+  return hydratePreset(record);
 }
 
 export async function deleteCharacterPreset(id) {
   if (!id) return false;
-  try {
-    const db = await openDB();
-    await reqToPromise(db.transaction(PRESET_STORE, 'readwrite').objectStore(PRESET_STORE).delete(id));
-    if (getLastPresetId() === id) setLastPresetId('');
-    return true;
-  } catch {
-    return false;
-  }
+  const rows = await readPresetRows();
+  await writePresetRows(rows.filter((item) => item.id !== id));
+  if (getLastPresetId() === id) setLastPresetId('');
+  return true;
 }
 
 /* ----------------------------------------------------------------- scenes */

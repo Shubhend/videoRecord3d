@@ -535,6 +535,7 @@ function buildLaneCard(i) {
 
     <label class="field-label">Character preset</label>
     <select data-role="preset"><option value="">— Saved characters —</option></select>
+    <p class="hint">Save as stores this character on the server. Any browser that opens this site can load it.</p>
     <div class="btn-row">
       <button type="button" class="secondary" data-act="preset-save-as">Save as…</button>
       <button type="button" class="secondary" data-act="preset-update">Update</button>
