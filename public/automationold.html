@@ -1,0 +1,1302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Video Automation Dashboard</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: system-ui, 'Segoe UI', Roboto, sans-serif;
+      background: #0f172a;
+      min-height: 100vh;
+      color: #e2e8f0;
+      padding: 1.5rem;
+    }
+
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+
+    /* ============ FORM CARD ============ */
+    .form-card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 1rem;
+      padding: 1.75rem;
+      margin-bottom: 1.5rem;
+      box-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.5);
+    }
+
+    .form-card h2 {
+      font-size: 1.1rem;
+      font-weight: 600;
+      margin-bottom: 1.25rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .form-card h2 .badge {
+      font-size: 0.7rem;
+      background: #6366f1;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      font-weight: 600;
+      letter-spacing: 0.5px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 1rem;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    .field.full {
+      grid-column: 1 / -1;
+    }
+
+    .field label {
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: #94a3b8;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .field label .req {
+      color: #f87171;
+    }
+
+    .field select,
+    .field input,
+    .field textarea {
+      background: #0f172a;
+      border: 1px solid #334155;
+      color: #e2e8f0;
+      padding: 0.65rem 0.9rem;
+      border-radius: 0.5rem;
+      font-size: 0.9rem;
+      font-family: inherit;
+      width: 100%;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+
+    .field select:focus,
+    .field input:focus,
+    .field textarea:focus {
+      outline: none;
+      border-color: #6366f1;
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+    }
+
+    .field textarea {
+      resize: vertical;
+      min-height: 110px;
+      line-height: 1.5;
+    }
+
+    .submit-row {
+      grid-column: 1 / -1;
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.75rem;
+      margin-top: 0.75rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid #334155;
+    }
+
+    .btn {
+      padding: 0.7rem 1.6rem;
+      border-radius: 0.5rem;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      transition: all 0.2s;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #6366f1, #8b5cf6);
+      color: white;
+      box-shadow: 0 8px 20px -6px rgba(99, 102, 241, 0.5);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      transform: translateY(-1px);
+      box-shadow: 0 12px 24px -6px rgba(99, 102, 241, 0.7);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: #94a3b8;
+      border: 1px solid #334155;
+    }
+
+    .btn-ghost:hover {
+      background: #334155;
+      color: #e2e8f0;
+    }
+
+    /* ============ RECORDS ============ */
+    .records-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1rem;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+
+    .records-header h2 {
+      font-size: 1.1rem;
+      font-weight: 600;
+    }
+
+    .count {
+      font-size: 0.8rem;
+      color: #94a3b8;
+      background: #1e293b;
+      padding: 0.3rem 0.8rem;
+      border-radius: 999px;
+      border: 1px solid #334155;
+    }
+
+    .refresh-btn {
+      background: #334155;
+      color: #e2e8f0;
+      border: 1px solid #475569;
+      padding: 0.5rem 1rem;
+      border-radius: 0.5rem;
+      font-size: 0.85rem;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+
+    .refresh-btn:hover:not(:disabled) { background: #475569; }
+    .refresh-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .records {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 1rem;
+    }
+
+    .record-card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 0.75rem;
+      padding: 1.25rem;
+      transition: border-color 0.2s, transform 0.15s;
+    }
+
+    .record-card:hover {
+      border-color: #6366f1;
+      transform: translateY(-2px);
+    }
+
+    .record-field { margin-bottom: 0.6rem; }
+    .record-field:last-child { margin-bottom: 0; }
+
+    .record-field .key {
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: #64748b;
+      font-weight: 600;
+      margin-bottom: 0.15rem;
+    }
+
+    .record-field .value {
+      font-size: 0.88rem;
+      color: #e2e8f0;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .record-field .value.empty { color: #475569; font-style: italic; }
+
+    /* States */
+    .state {
+      text-align: center;
+      padding: 3rem 1rem;
+      color: #64748b;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 0.75rem;
+    }
+
+    .state.error { color: #f87171; border-color: #7f1d1d; }
+
+    .spinner {
+      width: 36px; height: 36px;
+      border: 3px solid #334155;
+      border-top-color: #6366f1;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin: 0 auto 1rem;
+    }
+
+    .spinner.sm {
+      width: 16px; height: 16px;
+      border-width: 2px;
+      margin: 0;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 2rem;
+      right: 2rem;
+      background: #1e293b;
+      color: #e2e8f0;
+      padding: 1rem 1.4rem;
+      border-radius: 0.75rem;
+      border: 1px solid #334155;
+      box-shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.6);
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      transform: translateY(150%);
+      transition: transform 0.3s ease;
+      z-index: 100;
+      max-width: 420px;
+      font-size: 0.9rem;
+    }
+
+    .toast.show { transform: translateY(0); }
+    .toast.success { border-left: 4px solid #22c55e; }
+    .toast.error   { border-left: 4px solid #ef4444; }
+
+    @media (max-width: 640px) {
+      body { padding: 0.75rem; }
+      .form-card { padding: 1.25rem; }
+      .form-grid { grid-template-columns: 1fr; }
+      .submit-row { flex-direction: column-reverse; }
+      .submit-row .btn { width: 100%; justify-content: center; }
+      .toast { left: 1rem; right: 1rem; bottom: 1rem; }
+    }
+
+    /* ============ MODAL (Direct Video Generation) ============ */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.65);
+      display: none;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 2rem 1rem;
+      z-index: 200;
+      overflow-y: auto;
+    }
+
+    .modal-backdrop.show { display: flex; }
+
+    .modal {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 1rem;
+      width: 100%;
+      max-width: 720px;
+      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.8);
+      margin: auto;
+    }
+
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 1.25rem 1.5rem;
+      border-bottom: 1px solid #334155;
+    }
+
+    .modal-header h3 {
+      font-size: 1rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .modal-close {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      font-size: 1.4rem;
+      line-height: 1;
+      cursor: pointer;
+      padding: 0.2rem 0.5rem;
+      border-radius: 0.4rem;
+    }
+
+    .modal-close:hover { background: #334155; color: #e2e8f0; }
+
+    .modal-body {
+      padding: 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+      max-height: 65vh;
+      overflow-y: auto;
+    }
+
+    .modal-section {
+      border: 1px solid #334155;
+      border-radius: 0.6rem;
+      padding: 1rem;
+    }
+
+    .modal-section h4 {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: #94a3b8;
+      font-weight: 600;
+      margin-bottom: 0.85rem;
+    }
+
+    .modal-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 0.9rem;
+    }
+
+    .modal-grid .field.full { grid-column: 1 / -1; }
+
+    .modal-footer {
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.75rem;
+      padding: 1.25rem 1.5rem;
+      border-top: 1px solid #334155;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.9rem;
+      color: #e2e8f0;
+    }
+
+    .checkbox-row input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: #6366f1;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <!-- ================= FORM CARD ================= -->
+    <section class="form-card">
+      <h2>
+        🎬 New Video Job
+        <span class="badge">videoautomation</span>
+      </h2>
+
+      <form id="jobForm">
+        <div class="form-grid" id="formGrid">
+          <div class="field full">
+            <div class="state" style="padding:1.5rem;">
+              <div class="spinner sm" style="margin:0 auto 0.5rem;"></div>
+              <div style="font-size:0.85rem;">Loading configuration…</div>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- ================= RECORDS ================= -->
+    <section>
+      <div class="records-header">
+        <h2>📋 Existing Jobs</h2>
+        <div style="display:flex;align-items:center;gap:0.75rem;">
+          <span class="count" id="countBadge">—</span>
+          <button class="refresh-btn" id="refreshBtn">↻ Refresh</button>
+        </div>
+      </div>
+      <div id="recordsContainer">
+        <div class="state">
+          <div class="spinner"></div>
+          <div>Loading records…</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <!-- ================= MODAL: DIRECT VIDEO GENERATION ================= -->
+  <div class="modal-backdrop" id="directModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>🎙️ Direct Video Generation</h3>
+        <button class="modal-close" id="directModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-section">
+          <h4>General</h4>
+          <div class="modal-grid">
+            <div class="field">
+              <label for="dv_jobId">Job ID</label>
+              <input type="text" id="dv_jobId" />
+            </div>
+            <div class="field">
+              <label for="dv_characters_count">Characters Count</label>
+              <input type="number" id="dv_characters_count" min="0" />
+            </div>
+            <div class="field full">
+              <label for="dv_webhook">Webhook</label>
+              <input type="url" id="dv_webhook" />
+            </div>
+            <div class="field full">
+              <label class="checkbox-row" style="text-transform:none;letter-spacing:0;font-weight:400;">
+                <input type="checkbox" id="dv_edit_mode" />
+                Edit Mode
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <h4>Character 1</h4>
+          <div class="modal-grid">
+            <div class="field full">
+              <label for="dv_char1_videoUrl">Video URL</label>
+              <input type="url" id="dv_char1_videoUrl" />
+            </div>
+            <div class="field full">
+              <label for="dv_char1_audio_ref">Audio Ref</label>
+              <input type="url" id="dv_char1_audio_ref" />
+            </div>
+            <div class="field full">
+              <label for="dv_char1_config">Config</label>
+              <input type="text" id="dv_char1_config" />
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <h4>Character 2</h4>
+          <div class="modal-grid">
+            <div class="field full">
+              <label for="dv_char2_videoUrl">Video URL</label>
+              <input type="url" id="dv_char2_videoUrl" />
+            </div>
+            <div class="field full">
+              <label for="dv_char2_audio_ref">Audio Ref</label>
+              <input type="url" id="dv_char2_audio_ref" />
+            </div>
+            <div class="field full">
+              <label for="dv_char2_config">Config</label>
+              <input type="text" id="dv_char2_config" />
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <h4>Script</h4>
+          <div class="field">
+            <textarea id="dv_script" placeholder="Script…"></textarea>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="directModalCancel" type="button">Cancel</button>
+        <button class="btn btn-primary" id="directModalGenerate" type="button">🚀 Generate & Open</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ============================================================
+    // CONFIG
+    // ============================================================
+    const BASE_URL = 'https://express.lovetoreads.com';
+    const TRIGGER_URL = 'http://92.4.76.244:8000/api/trigger/XAjOVnQHGmdUW9BLESQj8ek4IWg1FbVLKg9OkSkJl7yEBx2B';
+
+    // ---- Direct Video Generation defaults ----
+    const DV_BASE_URL = 'https://video.lovetoreads.com/podcast-split.html?job=';
+    const DV_DEFAULT_SCRIPT = 'सूरज की गर्मी से समुद्र, नदियों और तालाबों का पानी भाप बनकर आसमान में ऊपर उठती है!';
+    const DV_DEFAULT_CHAR_VIDEO_1 = 'https://video.lovetoreads.com/video-1.mp4';
+    const DV_DEFAULT_CHAR_VIDEO_2 = 'https://video.lovetoreads.com/video-2.mp4';
+    const DV_DEFAULT_AUDIO_REF = 'https://video.lovetoreads.com/clone_audio.wav?dfgdfgdg';
+    const DV_DEFAULT_CONFIG = 'Version-1 · 7587893613865004042';
+
+    let globalConfig = null;
+    let currentDirectJobId = '';
+
+    // ============================================================
+    // DOM
+    // ============================================================
+    const formGrid = document.getElementById('formGrid');
+    const jobForm = document.getElementById('jobForm');
+    const recordsContainer = document.getElementById('recordsContainer');
+    const countBadge = document.getElementById('countBadge');
+    const refreshBtn = document.getElementById('refreshBtn');
+    const toastEl = document.getElementById('toast');
+
+    const directModal = document.getElementById('directModal');
+    const directModalClose = document.getElementById('directModalClose');
+    const directModalCancel = document.getElementById('directModalCancel');
+    const directModalGenerate = document.getElementById('directModalGenerate');
+
+    // ============================================================
+    // TOAST
+    // ============================================================
+    let toastTimer = null;
+    function showToast(message, type = 'success') {
+      toastEl.className = 'toast ' + type;
+      toastEl.innerHTML = '';
+
+      const icon = document.createElement('span');
+      icon.textContent = type === 'success' ? '✓' : '✕';
+      icon.style.fontSize = '1.1rem';
+      icon.style.fontWeight = 'bold';
+      icon.style.color = type === 'success' ? '#22c55e' : '#ef4444';
+
+      const msg = document.createElement('span');
+      msg.textContent = message;
+
+      toastEl.appendChild(icon);
+      toastEl.appendChild(msg);
+      toastEl.classList.add('show');
+
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 4500);
+    }
+
+    // ============================================================
+    // 1) LOAD CONFIG  →  builds the form
+    // ============================================================
+    async function loadConfig() {
+      formGrid.innerHTML = `
+        <div class="field full">
+          <div class="state" style="padding:1.5rem;">
+            <div class="spinner sm" style="margin:0 auto 0.5rem;"></div>
+            <div style="font-size:0.85rem;">Loading configuration…</div>
+          </div>
+        </div>`;
+
+      try {
+        const res = await fetch(`${BASE_URL}/get`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ collection: 'globalconfig', query: {} })
+        });
+
+        if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+
+        const data = await res.json();
+        console.log('Config response:', data);
+
+        let cfg = data?.data ?? data;
+        if (Array.isArray(cfg)) cfg = cfg[0] || {};
+
+        if (!cfg || typeof cfg !== 'object') {
+          throw new Error('Unexpected config shape');
+        }
+
+        globalConfig = cfg;
+        buildForm(cfg);
+      } catch (err) {
+        console.error('Config error:', err);
+        formGrid.innerHTML = `
+          <div class="field full">
+            <div class="state error" style="padding:1.5rem;">
+              ⚠️ Failed to load configuration<br>
+              <small style="color:#94a3b8;">${escapeHtml(err.message)}</small>
+            </div>
+          </div>`;
+        showToast('Config load failed: ' + err.message, 'error');
+      }
+    }
+
+    // ============================================================
+    // 2) BUILD FORM from config
+    // ============================================================
+    function buildForm(cfg) {
+      formGrid.innerHTML = '';
+
+      function addField(labelText, element, { required = false, full = false } = {}) {
+        const wrap = document.createElement('div');
+        wrap.className = 'field' + (full ? ' full' : '');
+
+        const label = document.createElement('label');
+        label.htmlFor = element.id;
+        label.textContent = labelText;
+        if (required) {
+          const req = document.createElement('span');
+          req.className = 'req';
+          req.textContent = ' *';
+          label.appendChild(req);
+        }
+
+        wrap.appendChild(label);
+        wrap.appendChild(element);
+        formGrid.appendChild(wrap);
+      }
+
+      function makeSelect(id, options, placeholder) {
+        const sel = document.createElement('select');
+        sel.id = id;
+        sel.name = id;
+
+        const blank = document.createElement('option');
+        blank.value = '';
+        blank.textContent = placeholder || '— select —';
+        sel.appendChild(blank);
+
+        (options || []).forEach(opt => {
+          if (opt === null || opt === undefined) return;
+          const o = document.createElement('option');
+          o.value = String(opt);
+          o.textContent = String(opt) === '' ? '(empty)' : String(opt);
+          sel.appendChild(o);
+        });
+
+        return sel;
+      }
+
+      addField('Channel',
+        makeSelect('channel', cfg.channel, '— select channel —'),
+        { required: true });
+
+      addField('Recording',
+        makeSelect('recording', cfg.recording, '— select recording —'),
+        { required: true });
+
+      addField('Model',
+        makeSelect('model', cfg.model, '— select model —'),
+        { required: true });
+
+      addField('Device',
+        makeSelect('device', cfg.device, '— select device —'),
+        { required: true });
+
+      const webhook = document.createElement('input');
+      webhook.type = 'url';
+      webhook.id = 'webhookUrl';
+      webhook.name = 'webhookUrl';
+      webhook.placeholder = 'https://example.com/webhook';
+      webhook.value = cfg.webhookUrl || '';
+      addField('Webhook URL', webhook, { required: true });
+
+      // --- NEW: title (required) ---
+      const title = document.createElement('input');
+      title.type = 'text';
+      title.id = 'title';
+      title.name = 'title';
+      title.placeholder = 'Video title';
+      addField('Title', title, { required: true, full: true });
+
+      // --- NEW: description (required) ---
+      const description = document.createElement('textarea');
+      description.id = 'description';
+      description.name = 'description';
+      description.placeholder = 'Video description…';
+      addField('Description', description, { required: true, full: true });
+
+      // --- NEW: thumbnail_url (optional) ---
+      const thumbnail = document.createElement('input');
+      thumbnail.type = 'url';
+      thumbnail.id = 'thumbnail_url';
+      thumbnail.name = 'thumbnail_url';
+      thumbnail.placeholder = 'https://example.com/thumb.jpg (optional)';
+      addField('Thumbnail URL', thumbnail, { required: false, full: true });
+
+      const script = document.createElement('textarea');
+      script.id = 'script';
+      script.name = 'script';
+      script.placeholder = 'Paste your video script here…';
+      addField('Script', script, { required: true, full: true });
+
+      const row = document.createElement('div');
+      row.className = 'submit-row';
+
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'btn btn-ghost';
+      clearBtn.textContent = 'Clear';
+      clearBtn.addEventListener('click', () => {
+        jobForm.reset();
+        if (globalConfig?.webhookUrl) {
+          document.getElementById('webhookUrl').value = globalConfig.webhookUrl;
+        }
+      });
+
+      const submitBtn = document.createElement('button');
+      submitBtn.type = 'submit';
+      submitBtn.className = 'btn btn-primary';
+      submitBtn.innerHTML = '✨ Create Job';
+
+      row.appendChild(clearBtn);
+      row.appendChild(submitBtn);
+      formGrid.appendChild(row);
+
+      jobForm.onsubmit = handleSubmit;
+    }
+
+    // ============================================================
+    // 3) SUBMIT → POST /insert  → then → POST trigger API
+    // ============================================================
+    async function handleSubmit(e) {
+      e.preventDefault();
+
+      const submitBtn = jobForm.querySelector('button[type="submit"]');
+      const originalHTML = submitBtn.innerHTML;
+
+      const fd = new FormData(jobForm);
+      const values = Object.fromEntries(fd.entries());
+
+      // Sanitize script: remove characters that can break JSON creation
+      if (values.script) {
+        values.script = sanitizeScript(values.script);
+      }
+
+      const requiredKeys = ['channel', 'recording', 'model', 'device', 'webhookUrl', 'title', 'description', 'script'];
+      for (const k of requiredKeys) {
+        if (!values[k] || String(values[k]).trim() === '') {
+          showToast(`Please fill in "${k}"`, 'error');
+          const el = document.getElementById(k);
+          if (el) el.focus();
+          return;
+        }
+      }
+
+      const now = new Date();
+      const timestamp = Date.now();
+      const jobId = `job_${timestamp}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const body = {
+        ...values,
+        date: now.toISOString().slice(0, 10),
+        createdAt: now.toISOString(),
+        jobId,
+        stage: 'SPEECH_GENERATION'
+      };
+
+      const payload = {
+        collection: 'videoautomation',
+        data:body
+      };
+
+      console.log('Insert payload:', payload);
+
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = '<span class="spinner sm"></span> Creating…';
+
+      try {
+        // ---------- STEP 1: insert record ----------
+        const res = await fetch(`${BASE_URL}/insert`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!res.ok) throw new Error(`Insert failed: HTTP ${res.status} ${res.statusText}`);
+
+        const result = await res.json().catch(() => ({}));
+        console.log('Insert response:', result);
+
+        // ---------- STEP 2: fire trigger API ----------
+        const triggerBody = {
+          recording: values.recording,
+          model: values.model,
+          device: values.device,
+          "webhook-Url": values.webhookUrl,
+          script: values.script,
+          jobId,
+          channelId: values.channel,
+          title: values.title,
+          description: values.description,
+          thumbnail_url: values.thumbnail_url || ''
+        };
+
+        console.log('Trigger payload:', triggerBody);
+
+        submitBtn.innerHTML = '<span class="spinner sm"></span> Starting job…';
+
+        let triggerOk = false;
+        let triggerErrMsg = '';
+
+        try {
+          const triggerRes = await fetch(TRIGGER_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(triggerBody)
+          });
+
+          if (!triggerRes.ok) {
+            const errTxt = await triggerRes.text().catch(() => '');
+            triggerErrMsg = `HTTP ${triggerRes.status} ${triggerRes.statusText} ${errTxt}`.trim();
+            console.error('Trigger failed:', triggerErrMsg);
+          } else {
+            const triggerResult = await triggerRes.json().catch(() => ({}));
+            console.log('Trigger response:', triggerResult);
+            triggerOk = true;
+          }
+        } catch (netErr) {
+          // network / CORS error
+          triggerErrMsg = netErr.message;
+          console.error('Trigger network error:', netErr);
+        }
+
+        if (triggerOk) {
+          showToast(`Job ${jobId} created and triggered!`, 'success');
+        } else {
+          showToast(
+            `Job ${jobId} saved, but trigger failed: ${triggerErrMsg}`,
+            'error'
+          );
+        }
+
+        // Reset form
+        jobForm.reset();
+        if (globalConfig?.webhookUrl) {
+          document.getElementById('webhookUrl').value = globalConfig.webhookUrl;
+        }
+
+        // Refresh records list
+        loadRecords();
+      } catch (err) {
+        console.error('Submit error:', err);
+        showToast('Failed: ' + err.message, 'error');
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = originalHTML;
+      }
+    }
+
+    // ============================================================
+    // 4) LOAD RECORDS (videoautomation list)
+    // ============================================================
+    async function loadRecords() {
+      recordsContainer.innerHTML = `
+        <div class="state">
+          <div class="spinner"></div>
+          <div>Loading records…</div>
+        </div>`;
+      countBadge.textContent = '—';
+      refreshBtn.disabled = true;
+
+      try {
+        const res = await fetch(`${BASE_URL}/get`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ collection: 'videoautomation', query: {} })
+        });
+
+        if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+
+        const data = await res.json();
+        console.log('Records response:', data);
+
+        const records = extractRecords(data);
+
+        if (!records) {
+          recordsContainer.innerHTML = `
+            <div class="state error">
+              ⚠️ Could not find a records array in the response.
+            </div>`;
+          return;
+        }
+
+        if (records.length === 0) {
+          recordsContainer.innerHTML = `<div class="state">📭 No records yet.</div>`;
+          countBadge.textContent = '0 records';
+          return;
+        }
+
+        countBadge.textContent = `${records.length} record${records.length === 1 ? '' : 's'}`;
+        renderRecords(records);
+      } catch (err) {
+        console.error('Records fetch error:', err);
+        recordsContainer.innerHTML = `
+          <div class="state error">
+            ⚠️ Failed to load records<br>
+            <small style="color:#94a3b8;">${escapeHtml(err.message)}</small>
+          </div>`;
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    }
+
+    function extractRecords(response) {
+      if (!response) return null;
+      const candidate =
+        response.data ?? response.records ?? response.result ?? response.results ?? response;
+      if (Array.isArray(candidate)) return candidate;
+      if (candidate && typeof candidate === 'object') {
+        for (const key of ['records', 'data', 'items', 'results']) {
+          if (Array.isArray(candidate[key])) return candidate[key];
+        }
+      }
+      return null;
+    }
+
+    function renderRecords(records) {
+      const grid = document.createElement('div');
+      grid.className = 'records';
+
+      records.forEach((record, idx) => {
+        const link = `https://video.lovetoreads.com/face-follow.html?recording=${record.recording}&&model=${record.model}&&audio=${record.audio_url}&&device=${record.device}&&webhook=${record.webhookUrl}?jobId=${record.jobId} `;
+        record.videoGenerateLink = link;
+
+        const card = document.createElement('div');
+        card.className = 'record-card';
+
+        const header = document.createElement('div');
+        header.style.fontSize = '0.7rem';
+        header.style.color = '#6366f1';
+        header.style.fontWeight = '700';
+        header.style.marginBottom = '0.75rem';
+        header.style.textTransform = 'uppercase';
+        header.style.letterSpacing = '1px';
+        header.textContent = `#${idx + 1}`;
+        card.appendChild(header);
+
+        if (record && typeof record === 'object' && !Array.isArray(record)) {
+          const entries = Object.entries(record).filter(([k]) => k !== '_id' && k !== '__v');
+          if (entries.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'value empty';
+            empty.textContent = '(empty record)';
+            card.appendChild(empty);
+          } else {
+            entries.forEach(([k, v]) => card.appendChild(buildField(k, v)));
+          }
+        } else {
+          card.appendChild(buildField('value', record));
+        }
+
+        // ---- Action buttons based on stage ----
+        const actions = buildStageActions(record);
+        if (actions) card.appendChild(actions);
+
+        grid.appendChild(card);
+      });
+
+      recordsContainer.innerHTML = '';
+      recordsContainer.appendChild(grid);
+    }
+
+    // Fields whose values should be trimmed with a "Show more" toggle
+    const TRIM_KEYS = ['title', 'description', 'script', 'thumbnailUrl', 'thumbnail_url'];
+    const TRIM_LEN = 100;
+
+    function buildStageActions(record) {
+      const stage = record.stage;
+      if (!stage) return null;
+
+      const wrap = document.createElement('div');
+      wrap.style.marginTop = '0.9rem';
+      wrap.style.paddingTop = '0.9rem';
+      wrap.style.borderTop = '1px solid #334155';
+      wrap.style.display = 'flex';
+      wrap.style.flexWrap = 'wrap';
+      wrap.style.gap = '0.5rem';
+
+      if (stage === 'VIDEO_GENERATE') {
+        if (record.videoGenerateLink) {
+          wrap.appendChild(makeActionBtn('🎬 Open Video Generate Link', () => {
+            window.open(record.videoGenerateLink, '_blank');
+          }));
+        }
+      }
+
+      if (stage === 'PUBLISHING') {
+        if (record.video_url) {
+          const editUrl = buildEditUrl(record);
+          wrap.appendChild(makeActionBtn('✏️ Edit Video', () => {
+            window.open(editUrl, '_blank');
+          }));
+        }
+      }
+
+      if (stage === 'VIDEO_GENERATE' || stage === 'PUBLISHING') {
+        if (record.video_url) {
+          const uploadBtn = makeActionBtn('⬆️ Upload Video', null);
+          uploadBtn.addEventListener('click', () => handleUpload(record, uploadBtn));
+          wrap.appendChild(uploadBtn);
+        }
+      }
+
+      // ---- NEW: Direct Video Generation button (shown on every card) ----
+      const directBtn = makeActionBtn('🎙️ Direct Video Generation', null);
+      directBtn.addEventListener('click', () => openDirectModal(record));
+      wrap.appendChild(directBtn);
+
+      return wrap.children.length ? wrap : null;
+    }
+
+    function makeActionBtn(label, onClick) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.style.padding = '0.45rem 0.9rem';
+      btn.style.borderRadius = '0.4rem';
+      btn.style.fontSize = '0.78rem';
+      btn.style.fontWeight = '600';
+      btn.style.cursor = 'pointer';
+      btn.style.border = '1px solid #475569';
+      btn.style.background = '#334155';
+      btn.style.color = '#e2e8f0';
+      btn.style.transition = 'background 0.15s';
+      btn.addEventListener('mouseenter', () => { btn.style.background = '#475569'; });
+      btn.addEventListener('mouseleave', () => { btn.style.background = '#334155'; });
+      if (onClick) btn.addEventListener('click', onClick);
+      return btn;
+    }
+
+    function buildEditUrl(record) {
+      const base = 'https://ais-dev-66pvzyxujlgflt6jsqrigu-617061374304.asia-southeast1.run.app/';
+      const params = new URLSearchParams({
+        automaticGen: 'true',
+        device: record.device || '',
+        stockOverlay: 'auto',
+        captionPosition: 'bottom',
+        jobId: record.jobId || '',
+        videoUrl: record.video_url || '',
+        webhookUrl: record.webhookUrl || ''
+      });
+      return base + '?' + params.toString();
+    }
+
+    async function handleUpload(record, btn) {
+      const originalText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '⏳ Uploading…';
+
+      try {
+        const payload = {
+          jobId: record.jobId,
+          action: 'UPLOAD',
+          videoUrl: record.video_url
+        };
+
+        console.log('Upload payload:', payload);
+
+        const res = await fetch(TRIGGER_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!res.ok) {
+          const errTxt = await res.text().catch(() => '');
+          throw new Error(`HTTP ${res.status} ${res.statusText} ${errTxt}`.trim());
+        }
+
+        await res.json().catch(() => ({}));
+        showToast(`Upload triggered for ${record.jobId}`, 'success');
+      } catch (err) {
+        console.error('Upload error:', err);
+        showToast('Upload failed: ' + err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = originalText;
+      }
+    }
+
+    // ============================================================
+    // 5) DIRECT VIDEO GENERATION (modal)
+    // ============================================================
+    function openDirectModal(record) {
+      currentDirectJobId = record?.jobId || '';
+
+      document.getElementById('dv_jobId').value = currentDirectJobId || '234234';
+      document.getElementById('dv_characters_count').value = 2;
+      document.getElementById('dv_webhook').value = TRIGGER_URL;
+      document.getElementById('dv_edit_mode').checked = true;
+
+      document.getElementById('dv_char1_videoUrl').value = DV_DEFAULT_CHAR_VIDEO_1;
+      document.getElementById('dv_char1_audio_ref').value = DV_DEFAULT_AUDIO_REF;
+      document.getElementById('dv_char1_config').value = DV_DEFAULT_CONFIG;
+
+      document.getElementById('dv_char2_videoUrl').value = DV_DEFAULT_CHAR_VIDEO_2;
+      document.getElementById('dv_char2_audio_ref').value = DV_DEFAULT_AUDIO_REF;
+      document.getElementById('dv_char2_config').value = DV_DEFAULT_CONFIG;
+
+      document.getElementById('dv_script').value =
+        (record && record.script && String(record.script).trim()) || DV_DEFAULT_SCRIPT;
+
+      directModal.classList.add('show');
+    }
+
+    function closeDirectModal() {
+      directModal.classList.remove('show');
+    }
+
+    function buildDirectBase64Url() {
+      const jobId = document.getElementById('dv_jobId').value.trim();
+      const characters_count = parseInt(document.getElementById('dv_characters_count').value, 10) || 0;
+      const webhook = document.getElementById('dv_webhook').value.trim();
+      const edit_mode = document.getElementById('dv_edit_mode').checked;
+
+      const character = [
+        {
+          videoUrl: document.getElementById('dv_char1_videoUrl').value.trim(),
+          audio_ref: document.getElementById('dv_char1_audio_ref').value.trim(),
+          config: document.getElementById('dv_char1_config').value.trim()
+        },
+        {
+          videoUrl: document.getElementById('dv_char2_videoUrl').value.trim(),
+          audio_ref: document.getElementById('dv_char2_audio_ref').value.trim(),
+          config: document.getElementById('dv_char2_config').value.trim()
+        }
+      ];
+
+      const script = document.getElementById('dv_script').value;
+
+      const obj = {
+        custom: { jobId },
+        characters_count,
+        character,
+        script,
+        edit_mode,
+        webhook
+      };
+
+      const json = JSON.stringify(obj);
+      const base64 = btoa(unescape(encodeURIComponent(json)));
+      return DV_BASE_URL + base64;
+    }
+
+    directModalClose.addEventListener('click', closeDirectModal);
+    directModalCancel.addEventListener('click', closeDirectModal);
+    directModal.addEventListener('click', (e) => {
+      if (e.target === directModal) closeDirectModal();
+    });
+
+    directModalGenerate.addEventListener('click', () => {
+      try {
+        const url = buildDirectBase64Url();
+        window.open(url, '_blank');
+        closeDirectModal();
+      } catch (err) {
+        console.error('Direct generate error:', err);
+        showToast('Failed to generate: ' + err.message, 'error');
+      }
+    });
+
+    // ============================================================
+    // UTILITIES
+    // ============================================================
+    function buildField(key, value) {
+      const field = document.createElement('div');
+      field.className = 'record-field';
+
+      const k = document.createElement('div');
+      k.className = 'key';
+      k.textContent = key;
+
+      const v = document.createElement('div');
+      v.className = 'value';
+
+      if (value === null || value === undefined || value === '') {
+        v.classList.add('empty');
+        v.textContent = '(empty)';
+      } else if (typeof value === 'object') {
+        v.textContent = JSON.stringify(value, null, 2);
+      } else {
+        const str = String(value);
+        if (TRIM_KEYS.includes(key) && str.length > TRIM_LEN) {
+          const truncated = str.slice(0, TRIM_LEN);
+          const rest = str.slice(TRIM_LEN);
+
+          const shortSpan = document.createElement('span');
+          shortSpan.textContent = truncated;
+
+          const restSpan = document.createElement('span');
+          restSpan.textContent = rest;
+          restSpan.style.display = 'none';
+
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.textContent = 'Show more';
+          toggle.style.marginLeft = '0.4rem';
+          toggle.style.background = 'none';
+          toggle.style.border = 'none';
+          toggle.style.color = '#6366f1';
+          toggle.style.cursor = 'pointer';
+          toggle.style.fontSize = '0.78rem';
+          toggle.style.fontWeight = '600';
+          toggle.style.padding = '0';
+          toggle.style.textDecoration = 'underline';
+
+          let expanded = false;
+          toggle.addEventListener('click', () => {
+            expanded = !expanded;
+            restSpan.style.display = expanded ? 'inline' : 'none';
+            toggle.textContent = expanded ? 'Show less' : 'Show more';
+          });
+
+          v.appendChild(shortSpan);
+          v.appendChild(restSpan);
+          v.appendChild(toggle);
+        } else {
+          v.textContent = str;
+        }
+      }
+
+      field.appendChild(k);
+      field.appendChild(v);
+      return field;
+    }
+
+    function sanitizeScript(str) {
+      return String(str)
+        // remove backslashes (break JSON escaping)
+        .replace(/\\/g, '')
+        // remove unescaped double/single quotes and backticks
+        .replace(/["'`]/g, '')
+        // remove smart quotes
+        .replace(/[\u2018\u2019\u201C\u201D]/g, '')
+        // remove control characters except newline, carriage return, tab
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        // collapse repeated whitespace
+        .replace(/[ \t]+/g, ' ')
+        .trim();
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    // ============================================================
+    // INIT
+    // ============================================================
+    refreshBtn.addEventListener('click', loadRecords);
+
+    loadConfig();
+    loadRecords();
+  </script>
+</body>
+</html>
