@@ -9,19 +9,18 @@ export const EFFECTS = Object.freeze([
   'none', 'flash', 'zoom',
 ]);
 
-// 
+//  'bottom-left', 'bottom-right', 'lower-third', 'middle-center', 'top-center', 'top-left', 'top-right',
 
 export const CAPTION_POSITIONS = Object.freeze([
-  'bottom-center', 'bottom-left', 'bottom-right', 'lower-third',
-  'middle-center', 'top-center', 'top-left', 'top-right',
+  'bottom-center',
+  
 ]);
 
 // 'left-half', 'right-half', 'top-banner', 'bottom-banner',
 
 export const OVERLAY_POSITIONS = Object.freeze([
   'background', 'full', 'top-half', 'bottom-half',
-   'mini-left', 'mini-right',
-  'corner-tl', 'corner-tr', 'corner-bl', 'corner-br', 'pip',
+  'corner-bl', 'corner-br', 'pip',
 ]);
 
 export const OVERLAY_KINDS = Object.freeze(['none', 'effect', 'image']);
