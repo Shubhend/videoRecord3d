@@ -265,7 +265,7 @@ export function normalizeScene(raw) {
     manualMode: bool(raw?.manualMode, false),
     loopVideo: bool(raw?.loopVideo, true),
     playVideo: bool(raw?.playVideo, true),
-    gapSec: num(raw?.gapSec, 0.4, 0, 10),
+    gapSec: num(raw?.gapSec, 0, 0, 10),
     apiBase: str(raw?.apiBase, '', 300),
     videoName: str(raw?.videoName, '', 200),
     rects,

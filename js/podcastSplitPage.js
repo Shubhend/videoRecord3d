@@ -2839,7 +2839,6 @@ async function notifyJobWebhook(webhook, videoUrl, jobId, device) {
   }
   const payload = {
     jobId: String(jobId || ''),
-    action: 'UPLOAD',
     videoUrl,
     video_url: videoUrl,
     device: device || '',
@@ -2870,6 +2869,9 @@ async function runAutoJob() {
     jobLog('character', String(i + 1), item.model || '(preset model)', item.videoUrl, item.audioRef || '(no audio ref)', item.config || '(no config)');
   });
   setStatus('Job:', job.jobId ? `Starting ${job.jobId}` : 'Starting', 'warn');
+  scene.gapSec = 0;
+  const gapEl = $('opt-gap');
+  if (gapEl) gapEl.value = '0';
   jobLog('layout', String(job.count));
   if (job.device) {
     scene.edit.device = job.device;
