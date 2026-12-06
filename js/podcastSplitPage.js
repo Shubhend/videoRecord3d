@@ -2828,18 +2828,24 @@ async function saveJobVideo(blob, jobId) {
 }
 
 async function notifyJobWebhook(webhook, videoUrl, jobId, device) {
-  const res = await fetch('./api/assets/webhook', {
+  let target;
+  try {
+    target = new URL(String(webhook || '').trim());
+  } catch {
+    throw new Error('Invalid webhook URL');
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    throw new Error('Webhook must be http or https');
+  }
+  const res = await fetch(target.href, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({
-      url: webhook,
-      data: {
-        jobId: String(jobId || ''),
-        action: 'UPLOAD',
-        videoUrl,
-        video_url: videoUrl,
-        device: device || '',
-      },
+      jobId: String(jobId || ''),
+      action: 'UPLOAD',
+      videoUrl,
+      video_url: videoUrl,
+      device: device || '',
     }),
   });
   if (!res.ok) {
