@@ -10,6 +10,7 @@ import { deviceSize, paintEditOverlays } from './podcastSplitEditCatalog.js';
 import { cropSourceRect } from './podcastSplitLayout.js';
 
 const DEFAULT_EXPORT_WIDTH = 1280;
+const EXPORT_FPS = 60;
 const BITRATE_MP4 = { video: 6_000_000, audio: 192_000 };
 const BITRATE_WEBM_HQ = { video: 14_000_000, audio: 256_000 };
 
@@ -55,10 +56,13 @@ export class PodcastStageRecorder {
     this.format = opts.format === 'webm' ? 'webm' : 'mp4';
     this.quality = opts.quality === 'high' ? 'high' : 'standard';
     this.canvas = document.createElement('canvas');
-    this.ctx = this.canvas.getContext('2d');
+    this.ctx = this.canvas.getContext('2d', { alpha: false });
     this.recorder = null;
     this.chunks = [];
     this._raf = 0;
+    this._videoTrack = null;
+    this._pushFrames = false;
+    this._nextFrameAt = 0;
     this._mixCtx = null;
     this._mixDest = null;
     this._silentOsc = null;
@@ -202,10 +206,8 @@ export class PodcastStageRecorder {
       if (portrait) {
         const plate = this._facePlate(sample, gl, lane, flipVideo);
         const cover = placedRect(plate.width, plate.height, box, 'cover');
-        ctx.save();
-        ctx.filter = 'blur(42px)';
-        ctx.drawImage(plate, 0, 0, plate.width, plate.height, cover.x - 48, cover.y - 48, cover.w + 96, cover.h + 96);
-        ctx.restore();
+        const soft = this._softPlate(plate);
+        ctx.drawImage(soft, 0, 0, soft.width, soft.height, cover.x - 48, cover.y - 48, cover.w + 96, cover.h + 96);
         ctx.fillStyle = 'rgba(0,0,0,0.28)';
         ctx.fillRect(x, y, cellW, cellH);
         paintLayer(plate, 0, 0, plate.width, plate.height, false);
@@ -254,6 +256,22 @@ export class PodcastStageRecorder {
     return plate;
   }
 
+  /** Small copy of the plate. Scaling it up reads as a blur without a full-frame filter. */
+  _softPlate(plate) {
+    if (!this._soft) this._soft = document.createElement('canvas');
+    const soft = this._soft;
+    const w = 64;
+    const h = Math.max(2, Math.round((w * plate.height) / Math.max(1, plate.width)));
+    if (soft.width !== w || soft.height !== h) {
+      soft.width = w;
+      soft.height = h;
+    }
+    const ctx = soft.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(plate, 0, 0, w, h);
+    return soft;
+  }
+
   async start({ stageEl, laneViews, cols }) {
     if (!PodcastStageRecorder.supported()) {
       throw new Error('Export is not supported in this browser (MediaRecorder / captureStream).');
@@ -263,7 +281,28 @@ export class PodcastStageRecorder {
     await this._ensureMixAudio();
 
     this.paintFrame({ stageEl, laneViews, cols });
-    const videoStream = this.canvas.captureStream(30);
+    // A fixed 30 fps timer grabs the canvas between paints, so the head holds and jumps.
+    // Push each painted frame instead, at an even 60 fps.
+    let videoStream = this.canvas.captureStream(0);
+    this._videoTrack = videoStream.getVideoTracks()[0] || null;
+    this._pushFrames = typeof this._videoTrack?.requestFrame === 'function';
+    if (!this._pushFrames) {
+      try {
+        this._videoTrack?.stop();
+      } catch {
+        /* ignore */
+      }
+      videoStream = this.canvas.captureStream(EXPORT_FPS);
+      this._videoTrack = videoStream.getVideoTracks()[0] || null;
+    }
+    if (this._videoTrack) this._videoTrack.contentHint = 'motion';
+    if (this._pushFrames) {
+      try {
+        this._videoTrack.requestFrame();
+      } catch {
+        /* ignore */
+      }
+    }
     const mix = this._mixDest;
 
     const combined = new MediaStream([...videoStream.getVideoTracks()]);
@@ -291,10 +330,21 @@ export class PodcastStageRecorder {
     this.recorder.start(500);
     this.state = 'recording';
 
-    const tick = () => {
+    const frameMs = 1000 / EXPORT_FPS;
+    this._nextFrameAt = performance.now();
+    const tick = (now) => {
       if (this.state !== 'recording') return;
-      this.paintFrame({ stageEl, laneViews, cols });
       this._raf = requestAnimationFrame(tick);
+      if (now + 0.5 < this._nextFrameAt) return;
+      const late = now - this._nextFrameAt;
+      this._nextFrameAt = late > frameMs ? now + frameMs : this._nextFrameAt + frameMs;
+      this.paintFrame({ stageEl, laneViews, cols });
+      if (!this._pushFrames) return;
+      try {
+        this._videoTrack.requestFrame();
+      } catch {
+        /* ignore */
+      }
     };
     this._raf = requestAnimationFrame(tick);
   }
@@ -302,6 +352,8 @@ export class PodcastStageRecorder {
   async stop() {
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = 0;
+    this._videoTrack = null;
+    this._pushFrames = false;
     this._stopLineAudio();
 
     const raw = await new Promise((resolve) => {
