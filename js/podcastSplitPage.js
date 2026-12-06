@@ -2837,16 +2837,20 @@ async function notifyJobWebhook(webhook, videoUrl, jobId, device) {
   if (target.protocol !== 'http:' && target.protocol !== 'https:') {
     throw new Error('Webhook must be http or https');
   }
-  const res = await fetch(target.href, {
+  const payload = {
+    jobId: String(jobId || ''),
+    action: 'UPLOAD',
+    videoUrl,
+    video_url: videoUrl,
+    device: device || '',
+  };
+  // The page is https, so the browser blocks a direct call to an http webhook.
+  // The site then posts this same body to the webhook URL from the job.
+  const deliverViaSite = location.protocol === 'https:' && target.protocol === 'http:';
+  const res = await fetch(deliverViaSite ? './api/assets/webhook' : target.href, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      jobId: String(jobId || ''),
-      action: 'UPLOAD',
-      videoUrl,
-      video_url: videoUrl,
-      device: device || '',
-    }),
+    body: JSON.stringify(deliverViaSite ? { url: target.href, data: payload } : payload),
   });
   if (!res.ok) {
     const detail = await res.text();
