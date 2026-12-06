@@ -412,6 +412,31 @@ async function handleApi(req, res, url) {
     return true;
   }
 
+  if (pathname === '/api/assets/remote' && req.method === 'GET') {
+    let target;
+    try {
+      target = new URL(String(url.searchParams.get('url') || ''));
+    } catch {
+      sendJson(res, 400, { error: 'Invalid remote URL' });
+      return true;
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+      sendJson(res, 400, { error: 'Remote URL must be http or https' });
+      return true;
+    }
+    const resp = await fetch(target.href);
+    if (!resp.ok) {
+      sendJson(res, 502, { error: `Remote file failed (${resp.status})` });
+      return true;
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    res.statusCode = 200;
+    res.setHeader('Content-Type', resp.headers.get('content-type') || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(buf);
+    return true;
+  }
+
   if (pathname === '/api/assets/webhook' && req.method === 'POST') {
     const buf = await readBody(req);
     let body = {};

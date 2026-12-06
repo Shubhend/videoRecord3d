@@ -53,6 +53,7 @@ export class PodcastStageRecorder {
    */
   constructor(opts = {}) {
     this.format = opts.format === 'webm' ? 'webm' : 'mp4';
+    this.quality = opts.quality === 'high' ? 'high' : 'standard';
     this.canvas = document.createElement('canvas');
     this.ctx = this.canvas.getContext('2d');
     this.recorder = null;
@@ -274,7 +275,9 @@ export class PodcastStageRecorder {
     const mimeType = pickRecordMime(hasAudio, { preferWebm });
     const br = preferWebm ? BITRATE_WEBM_HQ : BITRATE_MP4;
     const pixels = Math.max(1, this.canvas.width * this.canvas.height);
-    const videoBits = Math.round(Math.min(18_000_000, Math.max(br.video, pixels * 8)));
+    const cap = this.quality === 'high' ? 40_000_000 : 18_000_000;
+    const floor = this.quality === 'high' ? Math.max(br.video, 20_000_000) : br.video;
+    const videoBits = Math.round(Math.min(cap, Math.max(floor, pixels * (this.quality === 'high' ? 12 : 8))));
     const opts = { videoBitsPerSecond: videoBits };
     if (hasAudio) opts.audioBitsPerSecond = br.audio;
     if (mimeType) opts.mimeType = mimeType;

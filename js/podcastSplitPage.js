@@ -1803,6 +1803,25 @@ async function runEditPlan() {
   renderEditGrid();
   if (photoError && !photos) setStatus('Photos failed:', photoError, 'err');
   else setStatus('Edit ready:', `${photos} photo${photos === 1 ? '' : 's'} from the lyrics. Adjust the timeline, then export.`, photos ? 'ok' : 'warn');
+  return { photos, photoError };
+}
+
+function setEditOpen(open) {
+  editOpen = !!open;
+  if (editOpen) {
+    scene.edit = syncCues(scene.edit, lines, scene.count);
+    const device = $('edit-device');
+    if (device) device.value = scene.edit.device;
+    $('edit-timeline').hidden = false;
+    syncEditOptionUi();
+    applyDeviceFrame();
+    renderEditGrid();
+  } else {
+    $('edit-timeline').hidden = true;
+    clearLiveCue();
+    applyDeviceFrame();
+  }
+  updateButtons();
 }
 
 function bindEditMode() {
@@ -1817,20 +1836,7 @@ function bindEditMode() {
     scheduleAutosave();
   });
   $('btn-edit-mode').addEventListener('click', () => {
-    editOpen = !editOpen;
-    if (editOpen) {
-      scene.edit = syncCues(scene.edit, lines, scene.count);
-      device.value = scene.edit.device;
-      $('edit-timeline').hidden = false;
-      syncEditOptionUi();
-      applyDeviceFrame();
-      renderEditGrid();
-    } else {
-      $('edit-timeline').hidden = true;
-      clearLiveCue();
-      applyDeviceFrame();
-    }
-    updateButtons();
+    setEditOpen(!editOpen);
   });
   $('btn-edit-plan').addEventListener('click', () => {
     runEditPlan().catch((err) => setStatus('Edit failed:', err?.message || String(err), 'err'));
@@ -1894,7 +1900,7 @@ function markCurrentRow(line) {
   if (line) rowFor(line)?.classList.add('current');
 }
 
-async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4' } = {}) {
+async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4', exportQuality = '' } = {}) {
   if (play.running) return;
   const queue = indices.filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
   if (!queue.length) {
@@ -1911,10 +1917,14 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
   }
 
   let stageRecorder = null;
+  let exportedBlob = null;
   if (exportRecord && editOpen && queue.length) await showLiveCue(lines[queue[0]]);
   if (exportRecord) {
     const layout = LAYOUTS[scene.layoutId] ?? LAYOUTS.full;
-    stageRecorder = new PodcastStageRecorder({ format: exportFormat === 'webm' ? 'webm' : 'mp4' });
+    stageRecorder = new PodcastStageRecorder({
+      format: exportFormat === 'webm' ? 'webm' : 'mp4',
+      quality: exportQuality === 'high' ? 'high' : 'standard',
+    });
     stageRecorder._editShot = () => (editOpen && liveShot.cue ? { ...liveShot, cue: shownCue(liveShot.cue) } : null);
     try {
       await stageRecorder.start({ stageEl, laneViews, cols: layout.cols });
@@ -1980,6 +1990,7 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
       try {
         const blob = await stageRecorder.stop();
         if (blob) {
+          exportedBlob = blob;
           const base = safeFileName(
             scene.videoName?.replace(/\.[^.]+$/, '') || 'podcast-split',
             'podcast-split'
@@ -2007,6 +2018,7 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
     $('play-status').textContent = play.cancel ? 'Stopped' : 'Finished';
     updateButtons();
   }
+  return exportedBlob;
 }
 
 async function exportDialogueVideo(format = 'mp4') {
@@ -2467,6 +2479,223 @@ window.addEventListener('beforeunload', () => {
   saveAutosave(snapshot());
 });
 
+function decodeBase64Utf8(raw) {
+  let text = String(raw || '').trim().replace(/ /g, '+').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = text.length % 4;
+  if (pad) text += '='.repeat(4 - pad);
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function readAutoJob() {
+  const encoded = new URLSearchParams(location.search).get('job') || new URLSearchParams(location.search).get('data');
+  if (!encoded) return null;
+  let raw;
+  try {
+    raw = JSON.parse(decodeBase64Utf8(encoded));
+  } catch {
+    throw new Error('Job link is not valid base64 JSON');
+  }
+  const list = Array.isArray(raw?.character) ? raw.character : Array.isArray(raw?.characters) ? raw.characters : [];
+  const count = clampCount(Number(raw?.characters_count) || list.length || 1);
+  if (list.length < count) throw new Error(`Job has ${list.length} characters, expected ${count}`);
+  const characters = list.slice(0, count).map((item) => ({
+    videoUrl: String(item?.videoUrl || item?.video_url || '').trim(),
+    audioRef: String(item?.audio_ref || item?.audioRef || '').trim(),
+    config: String(item?.config || '').trim(),
+  }));
+  characters.forEach((item, i) => {
+    if (!item.videoUrl) throw new Error(`Character ${i + 1} is missing videoUrl`);
+  });
+  const script = String(raw?.script || '');
+  if (!script.trim()) throw new Error('Job script is empty');
+  return {
+    jobId: String(raw?.custom?.jobId ?? raw?.jobId ?? ''),
+    count,
+    characters,
+    script,
+    editMode: raw?.edit_mode === true || raw?.edit_mode === 'true',
+    webhook: String(raw?.webhook || '').trim(),
+    device: EDIT_DEVICES[raw?.device] ? raw.device : '',
+  };
+}
+
+async function fetchRemoteBlob(url) {
+  const res = await fetch(`./api/assets/remote?url=${encodeURIComponent(url)}`);
+  if (!res.ok) {
+    let message = `Could not load ${url}`;
+    try {
+      const data = await res.json();
+      if (data?.error) message = data.error;
+    } catch {
+      /* body was not JSON */
+    }
+    if (res.status === 404) message = 'Remote load route is missing. Restart the dev server.';
+    throw new Error(message);
+  }
+  return res.blob();
+}
+
+async function selectLaneConfig(i, config) {
+  const needle = String(config || '').trim().toLowerCase();
+  if (!needle) return;
+  const select = laneViews[i]?.cardEl?.querySelector('[data-role="preset"]');
+  const match = [...(select?.options || [])].find((opt) => {
+    if (!opt.value) return false;
+    const label = opt.textContent.trim().toLowerCase();
+    const name = label.split('·')[0].trim();
+    return opt.value.toLowerCase() === needle || label === needle || name === needle;
+  });
+  if (!match) throw new Error(`Config not found for ${laneLabel(i)}: ${config}`);
+  select.value = match.value;
+  await presetLoad(i, laneViews[i].cardEl);
+}
+
+async function applyCloneRef(i, url) {
+  const blob = await fetchRemoteBlob(url);
+  const base = decodeURIComponent(url.split('?')[0].split('/').pop() || 'reference.wav');
+  refBlobs[i] = new File([blob], base, { type: blob.type || 'audio/wav' });
+  scene.lanes[i].voice.refAudioUrl = url;
+  scene.lanes[i].voice.refName = base;
+  scene.lanes[i].voice.cloneEnabled = true;
+  syncCard(laneViews[i].cardEl, i);
+}
+
+async function loadRemoteLaneVideo(i, url) {
+  setStatus('Video:', `Loading ${laneLabel(i)}…`, 'warn');
+  const blob = await fetchRemoteBlob(url);
+  const base = decodeURIComponent(url.split('?')[0].split('/').pop() || `character-${i + 1}.mp4`);
+  const file = new File([blob], base, { type: blob.type || 'video/mp4' });
+  await loadLaneVideo(i, file);
+}
+
+async function settleFor(label, seconds) {
+  for (let left = seconds; left > 0; left -= 1) {
+    setStatus(label, `Waiting ${left}s so it can finish rendering…`, 'warn');
+    await sleep(1000);
+  }
+}
+
+function showOutputUrl(path) {
+  const box = $('output-url');
+  if (!box || !path) return '';
+  const href = new URL(String(path).replace(/^\.\//, ''), document.baseURI).href;
+  box.hidden = false;
+  box.replaceChildren();
+  box.append('Video URL: ');
+  const link = document.createElement('a');
+  link.href = href;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.textContent = href;
+  box.append(link);
+  return href;
+}
+
+async function saveJobVideo(blob, jobId) {
+  const ext = blob.type && blob.type.includes('mp4') ? 'mp4' : 'webm';
+  const cleaned = String(jobId || `output-${Date.now()}`)
+    .replace(/[^a-zA-Z0-9 _-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 80);
+  const name = cleaned ? `podcast-${cleaned}` : `output-${Date.now()}`;
+  const res = await fetch(`./api/assets/outputs?name=${encodeURIComponent(name)}&ext=${ext}`, {
+    method: 'POST',
+    headers: { 'X-Recording-Name': name },
+    body: blob,
+  });
+  if (!res.ok) {
+    let message = 'Could not save the video';
+    try {
+      const data = await res.json();
+      if (data?.error) message = data.error;
+    } catch {
+      /* ignore */
+    }
+    throw new Error(message);
+  }
+  const data = await res.json();
+  return data.url || `assets/outputs/${name}.${ext}`;
+}
+
+async function notifyJobWebhook(webhook, videoUrl, jobId) {
+  const res = await fetch('./api/assets/webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: webhook,
+      data: { video_url: videoUrl, jobId: String(jobId || '') },
+    }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(detail || `Webhook failed (${res.status})`);
+  }
+}
+
+async function runAutoJob() {
+  const job = readAutoJob();
+  if (!job) return;
+  setStatus('Job:', job.jobId ? `Starting ${job.jobId}` : 'Starting', 'warn');
+  await applyCount(job.count);
+  await refreshPresetSelects();
+  for (let i = 0; i < job.characters.length; i++) {
+    const item = job.characters[i];
+    setStatus('Job:', `${laneLabel(i)}: config, voice, and video`, 'warn');
+    if (item.config) await selectLaneConfig(i, item.config);
+    if (item.audioRef) await applyCloneRef(i, item.audioRef);
+    await loadRemoteLaneVideo(i, item.videoUrl);
+  }
+  await settleFor('Config:', 3);
+  setStatus('Job:', 'Loading the models…', 'warn');
+  await startTracking();
+  if (laneViews.some((view) => !view.lane.running || !view.lane.modelLoaded)) {
+    throw new Error('A character model did not finish loading');
+  }
+  await settleFor('Models:', 5);
+  const paste = $('script-paste');
+  if (paste) paste.value = job.script;
+  applyPastedScript();
+  const spoken = lines.filter((line) => line.text.trim());
+  if (!spoken.length) throw new Error('Script has no lines');
+  await runGenerate(spoken);
+  const failed = spoken.filter((line) => line.status !== 'ready' || !line.blob);
+  if (failed.length) throw new Error(`${failed.length} speech line${failed.length === 1 ? '' : 's'} failed`);
+  if (job.editMode) {
+    if (job.device) scene.edit.device = job.device;
+    scene.edit.options = { captions: true, assets: true, videoEffects: true, camera: true };
+    setEditOpen(true);
+    setStatus('Job:', 'Planning the edit…', 'warn');
+    const plan = await runEditPlan();
+    if (plan?.photoError && !plan.photos) throw new Error(plan.photoError);
+  }
+  if (job.jobId) scene.videoName = `podcast-${job.jobId}`;
+  setStatus('Job:', 'Exporting high quality…', 'warn');
+  const queue = lines.map((_, i) => i).filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
+  const blob = await playSequence(queue, { exportRecord: true, exportFormat: 'webm', exportQuality: 'high' });
+  if (!blob) throw new Error('Export did not produce a video');
+  setStatus('Job:', 'Saving the video URL…', 'warn');
+  const saved = await saveJobVideo(blob, job.jobId);
+  const videoUrl = showOutputUrl(saved);
+  let webhookNote = '';
+  if (job.webhook) {
+    setStatus('Job:', 'Sending the webhook…', 'warn');
+    try {
+      await notifyJobWebhook(job.webhook, videoUrl, job.jobId);
+      webhookNote = ' Webhook sent.';
+    } catch (err) {
+      console.error(err);
+      webhookNote = ` Webhook failed: ${err.message}`;
+    }
+  }
+  setStatus('Job finished:', `${videoUrl}${webhookNote}`, webhookNote.includes('failed') ? 'warn' : 'ok');
+  showOutputUrl(saved);
+}
+
 async function init() {
   models = await listModels();
   refBlobs = Array.from({ length: scene.count }, () => null);
@@ -2494,6 +2723,10 @@ async function init() {
         : 'Not running. Press Start tracking.';
     }
   }, 250);
+  runAutoJob().catch((err) => {
+    console.error(err);
+    setStatus('Auto job failed:', err?.message || String(err), 'err');
+  });
 }
 
 init().catch((err) => {
