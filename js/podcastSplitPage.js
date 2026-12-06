@@ -1814,9 +1814,31 @@ async function pickEditAsset(i) {
   renderEditGrid();
 }
 
-async function runEditPlan() {
-  scene.edit = syncCues(scene.edit, lines, scene.count);
-  setStatus('Edit:', 'Reading the lyrics for a few real pictures and looks…', 'warn');
+const EDIT_PLAN_MAX_LINES = 4;
+const EDIT_PLAN_MAX_CHARS = 700;
+const EDIT_PLAN_ATTEMPTS = 5;
+const EDIT_PLAN_RETRY_MS = 30_000;
+
+function editPlanChunks(rows) {
+  const chunks = [];
+  let current = [];
+  let chars = 0;
+  rows.forEach((row) => {
+    const len = String(row.text || '').length;
+    const full = current.length >= EDIT_PLAN_MAX_LINES || (current.length && chars + len > EDIT_PLAN_MAX_CHARS);
+    if (full) {
+      chunks.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(row);
+    chars += len;
+  });
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+async function requestEditChunk(rows) {
   const res = await fetch('./api/assets/edit/plan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1824,17 +1846,51 @@ async function runEditPlan() {
       device: scene.edit.device,
       laneCount: scene.count,
       options: editFlags(),
-      lines: lines.map((line) => ({
-        lineId: line.id,
-        lane: line.lane,
-        character: laneLabel(line.lane),
-        text: line.text,
-      })),
+      lines: rows,
     }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Edit plan failed');
-  scene.edit.cues = (data.cues || []).map((cue) => sanitizeCue(cue, scene.edit.device, scene.count));
+  if (!res.ok) throw new Error(data.error || `Edit plan failed (${res.status})`);
+  const cues = Array.isArray(data.cues) ? data.cues : [];
+  if (!cues.length) throw new Error('Edit plan returned no cues');
+  return cues.map((cue) => sanitizeCue(cue, scene.edit.device, scene.count));
+}
+
+async function runEditPlan() {
+  scene.edit = syncCues(scene.edit, lines, scene.count);
+  const rows = lines
+    .filter((line) => line.text.trim())
+    .map((line) => ({
+      lineId: line.id,
+      lane: line.lane,
+      character: laneLabel(line.lane),
+      text: line.text,
+    }));
+  const chunks = editPlanChunks(rows);
+  if (!chunks.length) throw new Error('Script has no lines to edit');
+  const cues = [];
+  for (let c = 0; c < chunks.length; c++) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= EDIT_PLAN_ATTEMPTS; attempt++) {
+      const part = `Part ${c + 1} of ${chunks.length}`;
+      setStatus('Edit:', attempt === 1 ? `${part}…` : `${part}, try ${attempt} of ${EDIT_PLAN_ATTEMPTS}…`, 'warn');
+      try {
+        cues.push(...(await requestEditChunk(chunks[c])));
+        lastError = null;
+        break;
+      } catch (err) {
+        lastError = err;
+        jobLog('edit chunk failed', part, `try ${attempt}`, err?.message || String(err));
+        if (attempt < EDIT_PLAN_ATTEMPTS) {
+          setStatus('Edit:', `${part} failed. Waiting 30s, then try ${attempt + 1}…`, 'warn');
+          await sleep(EDIT_PLAN_RETRY_MS);
+        }
+      }
+    }
+    if (lastError) throw lastError;
+  }
+  const planned = new Map(cues.map((cue) => [String(cue.lineId), cue]));
+  scene.edit.cues = scene.edit.cues.map((cue) => planned.get(String(cue.lineId)) || cue);
   let photos = 0;
   let photoError = '';
   for (let i = 0; i < scene.edit.cues.length; i++) {
@@ -2551,15 +2607,53 @@ function decodeBase64Utf8(raw) {
   return new TextDecoder().decode(bytes);
 }
 
-function readAutoJob() {
+function jobIdFromLink() {
   const encoded = new URLSearchParams(location.search).get('job') || new URLSearchParams(location.search).get('data');
-  if (!encoded) return null;
-  let raw;
+  if (!encoded) return '';
+  const plain = String(encoded).trim();
+  if (/^job_[\w-]+$/.test(plain)) return plain;
+  let text = '';
   try {
-    raw = JSON.parse(decodeBase64Utf8(encoded));
+    text = decodeBase64Utf8(plain).trim();
   } catch {
-    throw new Error('Job link is not valid base64 JSON');
+    throw new Error('Job link is not valid base64');
   }
+  if (!text) throw new Error('Job link is empty');
+  if (text.startsWith('{')) {
+    let raw;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new Error('Job link is not valid base64 JSON');
+    }
+    const id = String(raw?.custom?.jobId ?? raw?.jobId ?? '').trim();
+    if (!id) throw new Error('Job link has no job id');
+    return id;
+  }
+  return text.replace(/^["']|["']$/g, '').trim();
+}
+
+function firstJobRecord(data) {
+  if (Array.isArray(data)) return data[0] || null;
+  const candidate = data?.data ?? data?.records ?? data?.result ?? data?.results ?? data;
+  if (Array.isArray(candidate)) return candidate[0] || null;
+  if (candidate && typeof candidate === 'object') {
+    for (const key of ['records', 'data', 'items', 'results']) {
+      if (Array.isArray(candidate[key])) return candidate[key][0] || null;
+    }
+    if (candidate.jobId) return candidate;
+  }
+  return null;
+}
+
+function recordEditMode(raw) {
+  const value = raw?.edit_mode ?? raw?.editMode;
+  if (value === false || value === 'false') return false;
+  if (value === true || value === 'true') return true;
+  return true;
+}
+
+function jobFromRecord(raw, jobId) {
   const list = Array.isArray(raw?.character) ? raw.character : Array.isArray(raw?.characters) ? raw.characters : [];
   const count = clampCount(Number(raw?.characters_count) || list.length || 1);
   if (list.length < count) throw new Error(`Job has ${list.length} characters, expected ${count}`);
@@ -2575,14 +2669,31 @@ function readAutoJob() {
   const script = String(raw?.script || '');
   if (!script.trim()) throw new Error('Job script is empty');
   return {
-    jobId: String(raw?.custom?.jobId ?? raw?.jobId ?? ''),
+    jobId: String(raw?.jobId || jobId || '').trim(),
     count,
     characters,
     script,
-    editMode: raw?.edit_mode === true || raw?.edit_mode === 'true',
-    webhook: String(raw?.webhook || '').trim(),
+    editMode: recordEditMode(raw),
+    webhook: String(raw?.webhookUrl || raw?.webhook || '').trim(),
     device: resolveEditDevice(raw?.device || raw?.edit_device || raw?.export_device),
   };
+}
+
+async function loadAutoJob() {
+  const jobId = jobIdFromLink();
+  if (!jobId) return null;
+  setStatus('Job:', `Loading ${jobId}…`, 'warn');
+  jobLog('lookup', jobId);
+  const res = await fetch('https://express.lovetoreads.com/get', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ collection: 'videoautomation', query: { jobId } }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error || `Job lookup failed (${res.status})`);
+  const record = firstJobRecord(data);
+  if (!record) throw new Error(`No job found for ${jobId}`);
+  return jobFromRecord(record, jobId);
 }
 
 function mediaTypeFor(url, headerType) {
@@ -2858,7 +2969,7 @@ async function notifyJobWebhook(webhook, videoUrl, jobId, device) {
 }
 
 async function runAutoJob() {
-  const job = readAutoJob();
+  const job = await loadAutoJob();
   if (!job) {
     jobLog('no job query on this page');
     return;
