@@ -77,6 +77,14 @@ const laneVideoPark = $('lane-video-park');
 let activeVideoLane = 0;
 /** Full frame of each character's own video. Panels are arranged by layout, not cropped from one clip. */
 const FULL_FRAME = { x: 0, y: 0, w: 1, h: 1 };
+let jobLogging = false;
+
+function jobLog(...parts) {
+  const message = parts.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' ');
+  console.log('[podcast-job]', message);
+}
+
+jobLog('script loaded', location.href);
 
 /* ------------------------------------------------------------------ state */
 
@@ -345,22 +353,33 @@ async function loadLaneVideo(i, file) {
   scene.lanes[i].videoName = file.name;
   scene.videoName = scene.lanes.map((lane) => lane.videoName).filter(Boolean).join(', ');
   slot.video.loop = scene.loopVideo;
-  slot.video.src = slot.url;
   await new Promise((resolve, reject) => {
     const cleanup = () => {
       slot.video.removeEventListener('loadeddata', onOk);
       slot.video.removeEventListener('error', onErr);
     };
-    const onOk = () => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`${file.name} timed out before it could play`));
+    }, 30000);
+    const finish = (fn) => {
+      clearTimeout(timer);
+      fn();
+    };
+    const onOk = () => finish(() => {
       cleanup();
       resolve();
-    };
-    const onErr = () => {
+    });
+    const onErr = () => finish(() => {
       cleanup();
-      reject(new Error(`${file.name} could not be played in this browser`));
-    };
+      const code = slot.video.error?.code;
+      const reason = { 1: 'aborted', 2: 'network', 3: 'decode', 4: 'unsupported' }[code] || 'error';
+      reject(new Error(`${file.name} could not be played (${reason})`));
+    });
     slot.video.addEventListener('loadeddata', onOk);
     slot.video.addEventListener('error', onErr);
+    slot.video.src = slot.url;
+    if (slot.video.readyState >= 2) onOk();
   });
   updateVideoHint();
   fillVideoCharacterSelect();
@@ -865,6 +884,7 @@ async function startLane(i) {
   const manual = !!scene.manualMode;
   if (!manual) ensureTrackingVideo();
   setLaneState(i, manual ? 'Starting…' : 'Starting tracking…');
+  jobLog('tracking start', laneLabel(i), manual ? 'manual' : 'face');
   try {
     await view.lane.start({
       sourceVideo: laneVideoEl(i),
@@ -875,6 +895,7 @@ async function startLane(i) {
     });
   } catch (err) {
     setLaneState(i, `Tracking failed: ${err?.message || err} — try Manual mode`);
+    jobLog('tracking failed', laneLabel(i), err?.message || String(err));
     throw err;
   }
   tracking = true;
@@ -890,6 +911,7 @@ async function startLane(i) {
   if (scene.lanes[i].followFace) {
     setLaneState(i, 'Detecting face…');
     const found = await view.lane.waitForFaceDetected(8000);
+    jobLog('face', laneLabel(i), found ? 'found' : 'not found yet');
     view.lane.syncModelParent();
     setLaneState(
       i,
@@ -907,8 +929,13 @@ async function loadLaneModel(i, { initialAutoFit = true, resetPlacement = false 
   if (!view?.lane.running) throw new Error('Start tracking first');
   setLaneState(i, 'Loading model on face…');
   try {
+    jobLog('model loading', laneLabel(i), scene.lanes[i].modelName || scene.lanes[i].modelId || '');
     const source = await view.lane.loadModel({ initialAutoFit, resetPlacement });
-    if (!source) return;
+    if (!source) {
+      jobLog('model missing', laneLabel(i));
+      return;
+    }
+    jobLog('model loaded', laneLabel(i), source.name || '');
     const warn = view.lane.modelMissing ? ' (saved model missing, using default)' : '';
     const mode = scene.lanes[i].followFace ? 'Following face' : 'Manual';
     setLaneState(i, `${mode} · ${source.name}${warn} — drag panel or sliders`);
@@ -920,6 +947,7 @@ async function loadLaneModel(i, { initialAutoFit = true, resetPlacement = false 
   } catch (err) {
     console.error(err);
     setLaneState(i, `Model failed: ${err?.message || err}`);
+    jobLog('model failed', laneLabel(i), err?.message || String(err));
     throw err;
   }
 }
@@ -1473,11 +1501,13 @@ async function runGenerate(targets) {
     const prev = { status: line.status, blob: line.blob, duration: line.duration };
     line.status = 'generating';
     line.error = '';
+    jobLog('speech', `${targets.indexOf(line) + 1}/${targets.length}`, line.text.slice(0, 80));
     patchRow(line);
     updateSummary();
     try {
       const fromCache = await generateLine(line, signal, cache);
       line.status = 'ready';
+      jobLog('speech ready', fromCache ? 'cache' : 'generated', `${Math.round(line.duration || 0)}s`);
       ok += 1;
       if (fromCache) cached += 1;
       if (signal.aborted) break;
@@ -1492,6 +1522,7 @@ async function runGenerate(targets) {
         line.blob = null;
         line.duration = 0;
         failed += 1;
+        jobLog('speech failed', err?.message || String(err));
       }
     }
     patchRow(line);
@@ -2522,8 +2553,44 @@ function readAutoJob() {
   };
 }
 
+function mediaTypeFor(url, headerType) {
+  const clean = String(headerType || '').split(';')[0].trim().toLowerCase();
+  if (clean.startsWith('video/') || clean.startsWith('audio/')) return clean;
+  const path = String(url || '').split('?')[0].toLowerCase();
+  if (path.endsWith('.mp4')) return 'video/mp4';
+  if (path.endsWith('.webm')) return 'video/webm';
+  if (path.endsWith('.mov')) return 'video/quicktime';
+  if (path.endsWith('.wav')) return 'audio/wav';
+  if (path.endsWith('.mp3')) return 'audio/mpeg';
+  return clean || 'application/octet-stream';
+}
+
+async function blobFromResponse(res, url) {
+  const headerType = res.headers.get('content-type') || '';
+  jobLog('download start', res.headers.get('content-length') || 'unknown size', headerType || 'no type');
+  const buf = await res.arrayBuffer();
+  const head = new TextDecoder().decode(buf.slice(0, 24)).trim().toLowerCase();
+  jobLog('download', `${buf.byteLength} bytes`, headerType || 'no type', url);
+  if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('{') || head.startsWith('<')) {
+    throw new Error(`That URL did not return a media file (${headerType || head.slice(0, 24) || 'empty'})`);
+  }
+  if (buf.byteLength < 1024) throw new Error(`Media file is too small (${buf.byteLength} bytes)`);
+  return new Blob([buf], { type: mediaTypeFor(url, headerType) });
+}
+
 async function fetchRemoteBlob(url) {
-  const res = await fetch(`./api/assets/remote?url=${encodeURIComponent(url)}`);
+  jobLog('fetch', url);
+  try {
+    const direct = await fetch(url, { mode: 'cors', credentials: 'omit' });
+    jobLog('fetch direct', String(direct.status), direct.headers.get('content-type') || '');
+    if (direct.ok) return await blobFromResponse(direct, url);
+    jobLog('fetch direct rejected', String(direct.status));
+  } catch (err) {
+    jobLog('fetch direct failed', err?.message || String(err));
+  }
+  const proxied = `./api/assets/remote?url=${encodeURIComponent(url)}`;
+  const res = await fetch(proxied);
+  jobLog('fetch proxy', String(res.status), res.headers.get('content-type') || '');
   if (!res.ok) {
     let message = `Could not load ${url}`;
     try {
@@ -2532,43 +2599,111 @@ async function fetchRemoteBlob(url) {
     } catch {
       /* body was not JSON */
     }
-    if (res.status === 404) message = 'Remote load route is missing. Restart the dev server.';
+    if (res.status === 404) message = `Could not load ${url}. The file URL was blocked, and the dev proxy is not running.`;
     throw new Error(message);
   }
-  return res.blob();
+  return blobFromResponse(res, url);
+}
+
+function fileNameFromUrl(url, fallback) {
+  try {
+    return decodeURIComponent(new URL(url).pathname.split('/').pop() || fallback);
+  } catch {
+    return fallback;
+  }
 }
 
 async function selectLaneConfig(i, config) {
   const needle = String(config || '').trim().toLowerCase();
   if (!needle) return;
   const select = laneViews[i]?.cardEl?.querySelector('[data-role="preset"]');
-  const match = [...(select?.options || [])].find((opt) => {
-    if (!opt.value) return false;
+  const options = [...(select?.options || [])].filter((opt) => opt.value);
+  jobLog('configs', options.map((opt) => opt.textContent.trim()).join(' | ') || '(none saved)');
+  const tokens = needle.split('·').map((part) => part.trim()).filter((part) => part.length > 2);
+  const match = options.find((opt) => {
     const label = opt.textContent.trim().toLowerCase();
-    const name = label.split('·')[0].trim();
-    return opt.value.toLowerCase() === needle || label === needle || name === needle;
+    const value = opt.value.toLowerCase();
+    const parts = label.split('·').map((part) => part.trim());
+    if (value === needle || label === needle) return true;
+    if (parts.some((part) => part === needle || tokens.includes(part))) return true;
+    return tokens.some((token) => label.includes(token) || value.includes(token));
   });
   if (!match) throw new Error(`Config not found for ${laneLabel(i)}: ${config}`);
+  jobLog('config', laneLabel(i), match.textContent.trim());
   select.value = match.value;
   await presetLoad(i, laneViews[i].cardEl);
 }
 
 async function applyCloneRef(i, url) {
+  jobLog('audio ref', laneLabel(i), url);
   const blob = await fetchRemoteBlob(url);
-  const base = decodeURIComponent(url.split('?')[0].split('/').pop() || 'reference.wav');
+  const base = fileNameFromUrl(url, 'reference.wav');
   refBlobs[i] = new File([blob], base, { type: blob.type || 'audio/wav' });
   scene.lanes[i].voice.refAudioUrl = url;
   scene.lanes[i].voice.refName = base;
   scene.lanes[i].voice.cloneEnabled = true;
   syncCard(laneViews[i].cardEl, i);
+  jobLog('audio ref ready', laneLabel(i), `${blob.size} bytes`);
+}
+
+async function attachLaneVideo(i, url) {
+  const slot = ensureLaneSource(i);
+  const sameOrigin = new URL(url, location.href).origin === location.origin;
+  if (slot.url) URL.revokeObjectURL(slot.url);
+  slot.url = '';
+  slot.name = fileNameFromUrl(url, `character-${i + 1}.mp4`);
+  scene.lanes[i].videoName = slot.name;
+  slot.video.loop = scene.loopVideo;
+  if (sameOrigin) slot.video.removeAttribute('crossorigin');
+  else slot.video.crossOrigin = 'anonymous';
+  jobLog('video element', laneLabel(i), sameOrigin ? 'same origin' : 'cross origin', url);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`${slot.name} timed out before it could play`));
+    }, 30000);
+    const cleanup = () => {
+      clearTimeout(timer);
+      slot.video.removeEventListener('loadeddata', onOk);
+      slot.video.removeEventListener('error', onErr);
+    };
+    const onOk = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      cleanup();
+      const code = slot.video.error?.code;
+      const reason = { 1: 'aborted', 2: 'network', 3: 'decode', 4: 'unsupported' }[code] || 'error';
+      reject(new Error(`${slot.name} could not be played from its URL (${reason})`));
+    };
+    slot.video.addEventListener('loadeddata', onOk);
+    slot.video.addEventListener('error', onErr);
+    slot.video.src = url;
+    if (slot.video.readyState >= 2) onOk();
+  });
+  updateVideoHint();
+  fillVideoCharacterSelect();
+  syncPreviewLayout();
+  scheduleAutosave();
+  updateButtons();
 }
 
 async function loadRemoteLaneVideo(i, url) {
   setStatus('Video:', `Loading ${laneLabel(i)}…`, 'warn');
-  const blob = await fetchRemoteBlob(url);
-  const base = decodeURIComponent(url.split('?')[0].split('/').pop() || `character-${i + 1}.mp4`);
-  const file = new File([blob], base, { type: blob.type || 'video/mp4' });
-  await loadLaneVideo(i, file);
+  jobLog('video', laneLabel(i), url);
+  try {
+    const blob = await fetchRemoteBlob(url);
+    const base = fileNameFromUrl(url, `character-${i + 1}.mp4`);
+    const file = new File([blob], base, { type: blob.type || 'video/mp4' });
+    await loadLaneVideo(i, file);
+    jobLog('video ready', laneLabel(i), `${blob.size} bytes`, `${file.type}`);
+    return;
+  } catch (err) {
+    jobLog('video download failed', err?.message || String(err));
+  }
+  await attachLaneVideo(i, url);
+  jobLog('video ready', laneLabel(i), 'played from the remote URL');
 }
 
 async function settleFor(label, seconds) {
@@ -2639,64 +2774,96 @@ async function notifyJobWebhook(webhook, videoUrl, jobId) {
 
 async function runAutoJob() {
   const job = readAutoJob();
-  if (!job) return;
+  if (!job) {
+    jobLog('no job query on this page');
+    return;
+  }
+  jobLogging = true;
+  jobLog('start', job.jobId || '(no job id)', `${job.count} characters`, job.editMode ? 'edit' : 'no edit');
+  job.characters.forEach((item, i) => {
+    jobLog('character', String(i + 1), item.videoUrl, item.audioRef || '(no audio ref)', item.config || '(no config)');
+  });
   setStatus('Job:', job.jobId ? `Starting ${job.jobId}` : 'Starting', 'warn');
+  jobLog('layout', String(job.count));
   await applyCount(job.count);
   await refreshPresetSelects();
   for (let i = 0; i < job.characters.length; i++) {
     const item = job.characters[i];
     setStatus('Job:', `${laneLabel(i)}: config, voice, and video`, 'warn');
+    jobLog('character setup', laneLabel(i));
     if (item.config) await selectLaneConfig(i, item.config);
+    else jobLog('config skipped', laneLabel(i));
     if (item.audioRef) await applyCloneRef(i, item.audioRef);
+    else jobLog('audio ref skipped', laneLabel(i));
     await loadRemoteLaneVideo(i, item.videoUrl);
   }
+  jobLog('settle', '3s after config and video');
   await settleFor('Config:', 3);
   setStatus('Job:', 'Loading the models…', 'warn');
+  jobLog('tracking', 'starting all characters');
   await startTracking();
+  laneViews.forEach((view, i) => {
+    jobLog('lane', laneLabel(i), view.lane.running ? 'running' : 'stopped', view.lane.modelLoaded ? 'model on' : 'model off');
+  });
   if (laneViews.some((view) => !view.lane.running || !view.lane.modelLoaded)) {
     throw new Error('A character model did not finish loading');
   }
+  jobLog('settle', '5s so the models can render');
   await settleFor('Models:', 5);
   const paste = $('script-paste');
   if (paste) paste.value = job.script;
   applyPastedScript();
   const spoken = lines.filter((line) => line.text.trim());
+  jobLog('script', `${spoken.length} lines`);
   if (!spoken.length) throw new Error('Script has no lines');
   await runGenerate(spoken);
   const failed = spoken.filter((line) => line.status !== 'ready' || !line.blob);
   if (failed.length) throw new Error(`${failed.length} speech line${failed.length === 1 ? '' : 's'} failed`);
+  jobLog('speech done', `${spoken.length} lines`);
   if (job.editMode) {
     if (job.device) scene.edit.device = job.device;
     scene.edit.options = { captions: true, assets: true, videoEffects: true, camera: true };
     setEditOpen(true);
     setStatus('Job:', 'Planning the edit…', 'warn');
+    jobLog('edit', scene.edit.device || 'desktop');
     const plan = await runEditPlan();
+    jobLog('edit ready', `${plan?.photos || 0} photos`, plan?.photoError || '');
     if (plan?.photoError && !plan.photos) throw new Error(plan.photoError);
+  } else {
+    jobLog('edit skipped');
   }
   if (job.jobId) scene.videoName = `podcast-${job.jobId}`;
   setStatus('Job:', 'Exporting high quality…', 'warn');
+  jobLog('export', 'high quality webm');
   const queue = lines.map((_, i) => i).filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
   const blob = await playSequence(queue, { exportRecord: true, exportFormat: 'webm', exportQuality: 'high' });
   if (!blob) throw new Error('Export did not produce a video');
+  jobLog('export ready', `${blob.size} bytes`, blob.type || '');
   setStatus('Job:', 'Saving the video URL…', 'warn');
   const saved = await saveJobVideo(blob, job.jobId);
   const videoUrl = showOutputUrl(saved);
+  jobLog('saved', videoUrl);
   let webhookNote = '';
   if (job.webhook) {
     setStatus('Job:', 'Sending the webhook…', 'warn');
+    jobLog('webhook', job.webhook);
     try {
       await notifyJobWebhook(job.webhook, videoUrl, job.jobId);
       webhookNote = ' Webhook sent.';
+      jobLog('webhook sent', job.jobId);
     } catch (err) {
       console.error(err);
       webhookNote = ` Webhook failed: ${err.message}`;
+      jobLog('webhook failed', err?.message || String(err));
     }
   }
   setStatus('Job finished:', `${videoUrl}${webhookNote}`, webhookNote.includes('failed') ? 'warn' : 'ok');
+  jobLog('finished', videoUrl);
   showOutputUrl(saved);
 }
 
 async function init() {
+  jobLog('init');
   models = await listModels();
   refBlobs = Array.from({ length: scene.count }, () => null);
   syncGlobalControls();
@@ -2723,8 +2890,10 @@ async function init() {
         : 'Not running. Press Start tracking.';
     }
   }, 250);
+  jobLog('init ready');
   runAutoJob().catch((err) => {
-    console.error(err);
+    console.error('[podcast-job] failed', err);
+    jobLog('failed', err?.message || String(err));
     setStatus('Auto job failed:', err?.message || String(err), 'err');
   });
 }
