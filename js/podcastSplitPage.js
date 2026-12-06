@@ -2116,7 +2116,7 @@ async function refreshPresetSelects(selectId = getLastPresetId()) {
       select.appendChild(opt);
     }
     const chosen = presets.find((p) => p.id === prev);
-    if (!chosen) continue;
+    if (!chosen) return;
     select.value = chosen.id;
     const option = [...select.options].find((opt) => opt.value === chosen.id);
     if (option) option.selected = true;
