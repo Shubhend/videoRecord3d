@@ -718,6 +718,14 @@ function bindCard(card, i) {
       return;
     }
 
+    if (el.dataset.role === 'preset' && ev.type === 'change') {
+      presetLoad(i, card).catch((err) => {
+        console.error(err);
+        setStatus('Preset load failed:', err?.message || String(err), 'err');
+      });
+      return;
+    }
+
     if (el.dataset.role === 'model' && ev.type === 'change') {
       scene.lanes[i].modelId = el.value;
       scene.lanes[i].modelName = el.selectedOptions[0]?.textContent ?? '';
@@ -2107,7 +2115,11 @@ async function refreshPresetSelects(selectId = getLastPresetId()) {
       opt.textContent = p.settings.modelName ? `${p.name} · ${p.settings.modelName}` : p.name;
       select.appendChild(opt);
     }
-    if (presets.some((p) => p.id === prev)) select.value = prev;
+    const chosen = presets.find((p) => p.id === prev);
+    if (!chosen) continue;
+    select.value = chosen.id;
+    const option = [...select.options].find((opt) => opt.value === chosen.id);
+    if (option) option.selected = true;
   });
 }
 
@@ -2614,25 +2626,38 @@ function fileNameFromUrl(url, fallback) {
   }
 }
 
-async function selectLaneConfig(i, config) {
+function presetLabel(preset) {
+  return preset?.settings?.modelName ? `${preset.name} · ${preset.settings.modelName}` : preset?.name || '';
+}
+
+function presetMatchesConfig(preset, config) {
   const needle = String(config || '').trim().toLowerCase();
+  if (!needle || !preset) return false;
+  const label = presetLabel(preset).trim().toLowerCase();
+  const name = String(preset.name || '').trim().toLowerCase();
+  const id = String(preset.id || '').trim().toLowerCase();
+  const tokens = needle.split(/[·|]/).map((part) => part.trim()).filter((part) => part.length > 2);
+  if (id === needle || label === needle || name === needle) return true;
+  if (tokens.some((token) => token === name || token === id || label.includes(token) || id.includes(token))) return true;
+  return label.includes(needle) || needle.includes(name);
+}
+
+async function selectLaneConfig(i, config) {
+  const needle = String(config || '').trim();
   if (!needle) return;
+  const presets = await listCharacterPresets();
+  jobLog('configs', presets.map((preset) => presetLabel(preset)).join(' | ') || '(none saved)');
+  const preset = presets.find((item) => presetMatchesConfig(item, needle));
+  if (!preset) throw new Error(`Config not found for ${laneLabel(i)}: ${config}`);
   const select = laneViews[i]?.cardEl?.querySelector('[data-role="preset"]');
-  const options = [...(select?.options || [])].filter((opt) => opt.value);
-  jobLog('configs', options.map((opt) => opt.textContent.trim()).join(' | ') || '(none saved)');
-  const tokens = needle.split('·').map((part) => part.trim()).filter((part) => part.length > 2);
-  const match = options.find((opt) => {
-    const label = opt.textContent.trim().toLowerCase();
-    const value = opt.value.toLowerCase();
-    const parts = label.split('·').map((part) => part.trim());
-    if (value === needle || label === needle) return true;
-    if (parts.some((part) => part === needle || tokens.includes(part))) return true;
-    return tokens.some((token) => label.includes(token) || value.includes(token));
-  });
-  if (!match) throw new Error(`Config not found for ${laneLabel(i)}: ${config}`);
-  jobLog('config', laneLabel(i), match.textContent.trim());
-  select.value = match.value;
+  if (select) {
+    select.value = preset.id;
+    const option = [...select.options].find((opt) => opt.value === preset.id);
+    if (option) option.selected = true;
+  }
+  jobLog('config selected', laneLabel(i), presetLabel(preset));
   await presetLoad(i, laneViews[i].cardEl);
+  jobLog('config loaded', laneLabel(i), scene.lanes[i]?.modelName || preset.name);
 }
 
 async function applyCloneRef(i, url) {
