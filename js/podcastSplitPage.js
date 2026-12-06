@@ -2546,6 +2546,7 @@ function readAutoJob() {
   const count = clampCount(Number(raw?.characters_count) || list.length || 1);
   if (list.length < count) throw new Error(`Job has ${list.length} characters, expected ${count}`);
   const characters = list.slice(0, count).map((item) => ({
+    model: String(item?.model || item?.modelName || item?.modelId || '').trim(),
     videoUrl: String(item?.videoUrl || item?.video_url || '').trim(),
     audioRef: String(item?.audio_ref || item?.audioRef || '').trim(),
     config: String(item?.config || '').trim(),
@@ -2658,6 +2659,31 @@ async function selectLaneConfig(i, config) {
   jobLog('config selected', laneLabel(i), presetLabel(preset));
   await presetLoad(i, laneViews[i].cardEl);
   jobLog('config loaded', laneLabel(i), scene.lanes[i]?.modelName || preset.name);
+}
+
+function modelMatchesQuery(model, query) {
+  const needle = String(query || '').trim().toLowerCase();
+  if (!needle || !model) return false;
+  const name = String(model.name || '').trim().toLowerCase();
+  const id = String(model.id || '').trim().toLowerCase();
+  if (id === needle || name === needle || `${name} (uploaded)` === needle) return true;
+  return needle.length > 2 && (name.includes(needle) || id.includes(needle));
+}
+
+async function selectLaneModel(i, query) {
+  const needle = String(query || '').trim();
+  if (!needle) return;
+  if (!models.length) models = await listModels();
+  jobLog('models', models.map((model) => model.name).join(' | ') || '(none)');
+  const found = models.find((model) => modelMatchesQuery(model, needle));
+  if (!found) throw new Error(`Model not found for ${laneLabel(i)}: ${query}`);
+  scene.lanes[i].modelId = found.id;
+  scene.lanes[i].modelName = found.name;
+  fillModelSelect(laneViews[i]?.cardEl?.querySelector('[data-role="model"]'), scene.lanes[i]);
+  jobLog('model selected', laneLabel(i), found.name, found.id);
+  if (laneViews[i]?.lane.running) {
+    await loadLaneModel(i, { initialAutoFit: true, resetPlacement: false });
+  }
 }
 
 async function applyCloneRef(i, url) {
@@ -2807,7 +2833,7 @@ async function runAutoJob() {
   jobLogging = true;
   jobLog('start', job.jobId || '(no job id)', `${job.count} characters`, job.editMode ? 'edit' : 'no edit');
   job.characters.forEach((item, i) => {
-    jobLog('character', String(i + 1), item.videoUrl, item.audioRef || '(no audio ref)', item.config || '(no config)');
+    jobLog('character', String(i + 1), item.model || '(preset model)', item.videoUrl, item.audioRef || '(no audio ref)', item.config || '(no config)');
   });
   setStatus('Job:', job.jobId ? `Starting ${job.jobId}` : 'Starting', 'warn');
   jobLog('layout', String(job.count));
@@ -2819,6 +2845,8 @@ async function runAutoJob() {
     jobLog('character setup', laneLabel(i));
     if (item.config) await selectLaneConfig(i, item.config);
     else jobLog('config skipped', laneLabel(i));
+    if (item.model) await selectLaneModel(i, item.model);
+    else jobLog('model kept', laneLabel(i), scene.lanes[i]?.modelName || scene.lanes[i]?.modelId || '');
     if (item.audioRef) await applyCloneRef(i, item.audioRef);
     else jobLog('audio ref skipped', laneLabel(i));
     await loadRemoteLaneVideo(i, item.videoUrl);
