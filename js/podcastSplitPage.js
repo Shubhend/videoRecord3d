@@ -2827,13 +2827,19 @@ async function saveJobVideo(blob, jobId) {
   return data.url || `assets/outputs/${name}.${ext}`;
 }
 
-async function notifyJobWebhook(webhook, videoUrl, jobId) {
+async function notifyJobWebhook(webhook, videoUrl, jobId, device) {
   const res = await fetch('./api/assets/webhook', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       url: webhook,
-      data: { video_url: videoUrl, jobId: String(jobId || '') },
+      data: {
+        jobId: String(jobId || ''),
+        action: 'UPLOAD',
+        videoUrl,
+        video_url: videoUrl,
+        device: device || '',
+      },
     }),
   });
   if (!res.ok) {
@@ -2929,7 +2935,7 @@ async function runAutoJob() {
     setStatus('Job:', 'Sending the webhook…', 'warn');
     jobLog('webhook', job.webhook);
     try {
-      await notifyJobWebhook(job.webhook, videoUrl, job.jobId);
+      await notifyJobWebhook(job.webhook, videoUrl, job.jobId, job.device);
       webhookNote = ' Webhook sent.';
       jobLog('webhook sent', job.jobId);
     } catch (err) {
