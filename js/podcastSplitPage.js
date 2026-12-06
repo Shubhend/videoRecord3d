@@ -1,6 +1,6 @@
 /**
  * Podcast split page: one uploaded video per character (1..4), face tracking + a 3D model on
- * each video, speech one line at a time (VoxCPM), then merge the panels into one video.
+ * each video, speech in batches of three (VoxCPM), then merge the panels into one video.
  */
 import { listModels } from './faceFollowModelStore.js';
 import { PodcastLane } from './podcastSplitLane.js';
@@ -1489,62 +1489,87 @@ async function generateLine(line, signal, cache) {
   return false;
 }
 
-/** Generate the given lines strictly one after another. */
+/** Generate lines three at a time. Failures get one more pass after the rest finish. */
 async function runGenerate(targets) {
   if (genAbort || !targets.length) return;
   flushVoiceFromCards();
   genAbort = new AbortController();
   const { signal } = genAbort;
   const cache = new Map();
+  const batchSize = 3;
   updateButtons();
-  setStatus('Generating:', `${targets.length} line${targets.length === 1 ? '' : 's'}, one at a time`, 'warn');
+  setStatus(
+    'Generating:',
+    targets.length === 1 ? '1 line' : `${targets.length} lines, ${batchSize} at a time`,
+    'warn'
+  );
 
   let ok = 0;
-  let failed = 0;
   let cached = 0;
   let cancelled = false;
-  for (const line of targets) {
-    if (signal.aborted) {
-      cancelled = true;
-      break;
-    }
+  const failed = [];
+
+  const runOne = async (line, label) => {
     const prev = { status: line.status, blob: line.blob, duration: line.duration };
     line.status = 'generating';
     line.error = '';
-    jobLog('speech', `${targets.indexOf(line) + 1}/${targets.length}`, line.text.slice(0, 80));
+    jobLog('speech', label, line.text.slice(0, 80));
     patchRow(line);
     updateSummary();
     try {
       const fromCache = await generateLine(line, signal, cache);
       line.status = 'ready';
       jobLog('speech ready', fromCache ? 'cache' : 'generated', `${Math.round(line.duration || 0)}s`);
-      ok += 1;
-      if (fromCache) cached += 1;
-      if (signal.aborted) break;
-      if (!fromCache && targets.indexOf(line) < targets.length - 1) await sleep(2000);
+      return { ok: true, cached: !!fromCache };
     } catch (err) {
       if (signal.aborted) {
         Object.assign(line, prev);
-        cancelled = true;
-      } else {
-        line.status = 'error';
-        line.error = err?.message || String(err);
-        line.blob = null;
-        line.duration = 0;
-        failed += 1;
-        jobLog('speech failed', err?.message || String(err));
+        return { cancelled: true };
       }
+      line.status = 'error';
+      line.error = err?.message || String(err);
+      line.blob = null;
+      line.duration = 0;
+      jobLog('speech failed', err?.message || String(err));
+      return { ok: false };
+    } finally {
+      patchRow(line);
+      updateSummary();
     }
-    patchRow(line);
-    updateSummary();
-    if (cancelled) break;
+  };
+
+  const runBatch = async (batch, pass) => {
+    const results = await Promise.all(
+      batch.map((line) => runOne(line, `${pass}${targets.indexOf(line) + 1}/${targets.length}`))
+    );
+    results.forEach((result, i) => {
+      if (result.cancelled) cancelled = true;
+      else if (result.ok) {
+        ok += 1;
+        if (result.cached) cached += 1;
+      } else failed.push(batch[i]);
+    });
+  };
+
+  for (let i = 0; i < targets.length && !cancelled; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    setStatus('Generating:', `${Math.min(i + batch.length, targets.length)} of ${targets.length}`, 'warn');
+    await runBatch(batch, '');
+  }
+
+  if (!cancelled && failed.length) {
+    const retry = failed.splice(0, failed.length);
+    setStatus('Retrying speech:', `${retry.length} line${retry.length === 1 ? '' : 's'} that failed`, 'warn');
+    for (let i = 0; i < retry.length && !cancelled; i += batchSize) {
+      await runBatch(retry.slice(i, i + batchSize), 'retry ');
+    }
   }
 
   genAbort = null;
   updateButtons();
   lines.forEach((l) => patchRow(l));
   if (cancelled) setStatus('Cancelled.', `${ok} generated before cancel`, 'warn');
-  else if (failed) setStatus('Generation finished:', `${ok} ready, ${failed} failed (use Retry failed)`, 'err');
+  else if (failed.length) setStatus('Generation finished:', `${ok} ready, ${failed.length} failed (use Retry failed)`, 'err');
   else if (cached) setStatus('Generation finished:', `${ok} ready · ${cached} reused from the last 30 minutes`, 'ok');
   else setStatus('Generation finished:', `${ok} line${ok === 1 ? '' : 's'} ready — press Play all`, 'ok');
 }
