@@ -2030,7 +2030,7 @@ function markCurrentRow(line) {
   if (line) rowFor(line)?.classList.add('current');
 }
 
-async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4', exportQuality = '' } = {}) {
+async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4', exportQuality = '', download = true } = {}) {
   if (play.running) return;
   const queue = indices.filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
   if (!queue.length) {
@@ -2134,9 +2134,9 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
             scene.videoName?.replace(/\.[^.]+$/, '') || 'podcast-split',
             'podcast-split'
           );
-          stageRecorder.download(blob, base);
           const ext = stageRecorder.format === 'webm' || blob.type.includes('webm') ? 'webm' : 'mp4';
-          setStatus('Export saved:', `${base}.${ext}`, 'ok');
+          if (download) stageRecorder.download(blob, base);
+          setStatus('Export saved:', `${base}.${ext} (${Math.round(blob.size / 1000000)} MB)`, 'ok');
         } else {
           setStatus('Export failed:', 'no recording data', 'err');
         }
@@ -3071,7 +3071,12 @@ async function runAutoJob() {
   setStatus('Job:', 'Exporting high quality…', 'warn');
   jobLog('export', job.device || scene.edit.device || 'stage', 'high quality webm');
   const queue = lines.map((_, i) => i).filter((i) => lines[i]?.status === 'ready' && lines[i].blob);
-  const blob = await playSequence(queue, { exportRecord: true, exportFormat: 'webm', exportQuality: 'high' });
+  const blob = await playSequence(queue, {
+    exportRecord: true,
+    exportFormat: 'webm',
+    exportQuality: 'high',
+    download: false,
+  });
   if (!blob) throw new Error('Export did not produce a video');
   jobLog('export ready', `${blob.size} bytes`, blob.type || '');
   setStatus('Job:', 'Saving the video URL…', 'warn');

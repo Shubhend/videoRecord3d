@@ -10,9 +10,9 @@ import { deviceSize, paintEditOverlays } from './podcastSplitEditCatalog.js';
 import { cropSourceRect } from './podcastSplitLayout.js';
 
 const DEFAULT_EXPORT_WIDTH = 1280;
-const EXPORT_FPS = 60;
-const BITRATE_MP4 = { video: 6_000_000, audio: 192_000 };
-const BITRATE_WEBM_HQ = { video: 14_000_000, audio: 256_000 };
+const EXPORT_FPS = 30;
+const BITRATE_MP4 = { video: 4_000_000, audio: 128_000 };
+const BITRATE_WEBM_HQ = { video: 6_000_000, audio: 128_000 };
 
 function cellBox(x, y, w, h) {
   return { x, y, w, h };
@@ -281,28 +281,10 @@ export class PodcastStageRecorder {
     await this._ensureMixAudio();
 
     this.paintFrame({ stageEl, laneViews, cols });
-    // A fixed 30 fps timer grabs the canvas between paints, so the head holds and jumps.
-    // Push each painted frame instead, at an even 60 fps.
-    let videoStream = this.canvas.captureStream(0);
+    const videoStream = this.canvas.captureStream(EXPORT_FPS);
     this._videoTrack = videoStream.getVideoTracks()[0] || null;
-    this._pushFrames = typeof this._videoTrack?.requestFrame === 'function';
-    if (!this._pushFrames) {
-      try {
-        this._videoTrack?.stop();
-      } catch {
-        /* ignore */
-      }
-      videoStream = this.canvas.captureStream(EXPORT_FPS);
-      this._videoTrack = videoStream.getVideoTracks()[0] || null;
-    }
+    this._pushFrames = false;
     if (this._videoTrack) this._videoTrack.contentHint = 'motion';
-    if (this._pushFrames) {
-      try {
-        this._videoTrack.requestFrame();
-      } catch {
-        /* ignore */
-      }
-    }
     const mix = this._mixDest;
 
     const combined = new MediaStream([...videoStream.getVideoTracks()]);
@@ -313,10 +295,12 @@ export class PodcastStageRecorder {
     const preferWebm = this.format === 'webm';
     const mimeType = pickRecordMime(hasAudio, { preferWebm });
     const br = preferWebm ? BITRATE_WEBM_HQ : BITRATE_MP4;
+    // A 25 Mbps floor made a 1.5 minute file ~300 MB. The upload then never
+    // returned, so no video URL was saved. Keep a full-length file under ~100 MB.
     const pixels = Math.max(1, this.canvas.width * this.canvas.height);
-    const cap = this.quality === 'high' ? 40_000_000 : 18_000_000;
-    const floor = this.quality === 'high' ? Math.max(br.video, 20_000_000) : br.video;
-    const videoBits = Math.round(Math.min(cap, Math.max(floor, pixels * (this.quality === 'high' ? 12 : 8))));
+    const cap = this.quality === 'high' ? 8_000_000 : 4_000_000;
+    const floor = this.quality === 'high' ? 4_000_000 : 2_000_000;
+    const videoBits = Math.round(Math.min(cap, Math.max(floor, Math.min(br.video, pixels * 3))));
     const opts = { videoBitsPerSecond: videoBits };
     if (hasAudio) opts.audioBitsPerSecond = br.audio;
     if (mimeType) opts.mimeType = mimeType;
@@ -339,12 +323,6 @@ export class PodcastStageRecorder {
       const late = now - this._nextFrameAt;
       this._nextFrameAt = late > frameMs ? now + frameMs : this._nextFrameAt + frameMs;
       this.paintFrame({ stageEl, laneViews, cols });
-      if (!this._pushFrames) return;
-      try {
-        this._videoTrack.requestFrame();
-      } catch {
-        /* ignore */
-      }
     };
     this._raf = requestAnimationFrame(tick);
   }
@@ -352,27 +330,58 @@ export class PodcastStageRecorder {
   async stop() {
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = 0;
-    this._videoTrack = null;
-    this._pushFrames = false;
+    this.state = 'idle';
     this._stopLineAudio();
 
+    const recorder = this.recorder;
     const raw = await new Promise((resolve) => {
-      if (!this.recorder || this.recorder.state === 'inactive') {
-        this.state = 'idle';
-        return resolve(null);
-      }
-      this.recorder.onstop = () => {
+      const finish = () => {
         const blob = this.chunks.length ? new Blob(this.chunks, { type: this._mime }) : null;
-        this.state = 'idle';
-        this.recorder = null;
         resolve(blob);
       };
+      if (!recorder || recorder.state === 'inactive') {
+        finish();
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        finish();
+      };
+      // Chrome often never fires onstop for a manual canvas stream once the
+      // encoder falls behind. The 500ms slices already hold the video.
+      const force = setTimeout(() => {
+        try {
+          recorder.stream?.getTracks?.().forEach((track) => track.stop());
+        } catch {
+          /* ignore */
+        }
+      }, 4000);
+      const timer = setTimeout(() => {
+        clearTimeout(force);
+        done();
+      }, 6000);
+      recorder.onstop = () => {
+        clearTimeout(force);
+        clearTimeout(timer);
+        done();
+      };
+      recorder.ondataavailable = (e) => {
+        if (e.data?.size) this.chunks.push(e.data);
+      };
       try {
-        this.recorder.stop();
+        if (recorder.state === 'recording') recorder.requestData();
+        recorder.stop();
       } catch {
-        resolve(null);
+        clearTimeout(force);
+        clearTimeout(timer);
+        done();
       }
     });
+    this._videoTrack = null;
+    this._pushFrames = false;
+    this.recorder = null;
 
     if (this._silentOsc) {
       try {
