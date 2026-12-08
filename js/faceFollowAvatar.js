@@ -387,21 +387,22 @@ export class FaceAvatar {
 
   _applyLookAt(arkit) {
     const lookAt = this.vrm?.lookAt;
-    if (!lookAt?.applier) return;
+    if (!lookAt) return;
     const g = (k) => clamp01(arkit.get(k));
-    const yaw =
+    const yawDeg =
+      THREE.MathUtils.RAD2DEG *
       ((g('eyeLookOutLeft') + g('eyeLookInRight')) - (g('eyeLookInLeft') + g('eyeLookOutRight'))) *
       0.35 *
       this.exprIntensity;
-    const pitch =
+    const pitchDeg =
+      THREE.MathUtils.RAD2DEG *
       ((g('eyeLookUpLeft') + g('eyeLookUpRight')) - (g('eyeLookDownLeft') + g('eyeLookDownRight'))) *
       0.35 *
       this.exprIntensity;
-    if (typeof lookAt.yaw === 'number') lookAt.yaw = yaw;
-    if (typeof lookAt.pitch === 'number') lookAt.pitch = pitch;
-    if (lookAt.applier?.lookAt) {
-      const euler = new THREE.Euler(pitch, yaw, 0, 'YXZ');
-      lookAt.applier.lookAt(euler);
+    if (typeof lookAt.yaw === 'number') lookAt.yaw = yawDeg;
+    if (typeof lookAt.pitch === 'number') lookAt.pitch = pitchDeg;
+    if (typeof lookAt.applier?.applyYawPitch === 'function') {
+      lookAt.applier.applyYawPitch(yawDeg, pitchDeg);
     }
   }
 

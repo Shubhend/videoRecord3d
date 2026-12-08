@@ -546,11 +546,12 @@ class FaceAvatar {
     const lookLerp = Math.min(0.28, this._exprLerpFactor());
     this._lookYaw += (yawTarget - this._lookYaw) * lookLerp;
     this._lookPitch += (pitchTarget - this._lookPitch) * lookLerp;
-    if (typeof lookAt.yaw === 'number') lookAt.yaw = this._lookYaw;
-    if (typeof lookAt.pitch === 'number') lookAt.pitch = this._lookPitch;
-    if (lookAt.applier?.lookAt) {
-      const euler = new THREE.Euler(this._lookPitch, this._lookYaw, 0, 'YXZ');
-      lookAt.applier.lookAt(euler);
+    const yawDeg = THREE.MathUtils.RAD2DEG * this._lookYaw;
+    const pitchDeg = THREE.MathUtils.RAD2DEG * this._lookPitch;
+    if (typeof lookAt.yaw === 'number') lookAt.yaw = yawDeg;
+    if (typeof lookAt.pitch === 'number') lookAt.pitch = pitchDeg;
+    if (typeof lookAt.applier?.applyYawPitch === 'function') {
+      lookAt.applier.applyYawPitch(yawDeg, pitchDeg);
     }
   }
 
