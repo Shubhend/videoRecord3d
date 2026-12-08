@@ -481,7 +481,23 @@ async function handleApi(req, res, url) {
       sendJson(res, 400, { error: 'Invalid output name' });
       return true;
     }
-    await writeRecording(req, target.file);
+    const chunkRaw = url.searchParams.get('chunk');
+    const chunk = chunkRaw == null || chunkRaw === '' ? null : Number(chunkRaw);
+    const done = chunk == null || url.searchParams.get('done') === '1';
+    const buf = await readBody(req);
+    if (!buf.length && chunk == null) {
+      sendJson(res, 400, { error: 'Empty recording' });
+      return true;
+    }
+    await fsp.mkdir(path.dirname(target.file), { recursive: true });
+    const partial = `${target.file}.partial`;
+    if (chunk == null || chunk === 0) await fsp.writeFile(partial, buf);
+    else await fsp.appendFile(partial, buf);
+    if (!done) {
+      sendJson(res, 200, { ok: true, chunk });
+      return true;
+    }
+    await fsp.rename(partial, target.file);
     sendJson(res, 200, { name: target.safe, url: target.url });
     return true;
   }

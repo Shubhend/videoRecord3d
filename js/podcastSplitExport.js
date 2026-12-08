@@ -327,7 +327,8 @@ export class PodcastStageRecorder {
     this._raf = requestAnimationFrame(tick);
   }
 
-  async stop() {
+  async stop(onConvert) {
+    this._onConvert = typeof onConvert === 'function' ? onConvert : null;
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = 0;
     this.state = 'idle';
@@ -405,7 +406,7 @@ export class PodcastStageRecorder {
     if (this.format === 'webm' || raw.type.includes('webm')) {
       return raw;
     }
-    return ensureMp4Blob(raw);
+    return ensureMp4Blob(raw, this._onConvert);
   }
 
   download(blob, basename = 'podcast-split') {

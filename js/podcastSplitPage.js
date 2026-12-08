@@ -2127,7 +2127,9 @@ async function playSequence(indices, { exportRecord = false, exportFormat = 'mp4
     if (stageRecorder) {
       $('export-status').textContent = 'Finishing encode…';
       try {
-        const blob = await stageRecorder.stop();
+        const blob = await stageRecorder.stop((pct) => {
+          $('export-status').textContent = `Converting to MP4… ${pct}%`;
+        });
         if (blob) {
           exportedBlob = blob;
           const base = safeFileName(
@@ -2166,7 +2168,19 @@ async function exportDialogueVideo(format = 'mp4') {
     setStatus('Export:', 'generate audio for at least one script line first', 'warn');
     return;
   }
-  await playSequence(queue, { exportRecord: true, exportFormat: format });
+  const blob = await playSequence(queue, { exportRecord: true, exportFormat: format, download: true });
+  if (!blob) return;
+  try {
+    const saved = await saveJobVideo(blob, scene.videoName || 'podcast-split', (pct) => {
+      $('export-status').textContent = `Saving video URL… ${pct}%`;
+    });
+    const videoUrl = showOutputUrl(saved);
+    $('export-status').textContent = 'Video URL ready';
+    setStatus('Video URL:', videoUrl, 'ok');
+  } catch (err) {
+    console.error(err);
+    setStatus('Video URL failed:', err?.message || String(err), 'err');
+  }
 }
 
 function stopPlayback() {
@@ -2935,7 +2949,7 @@ function showOutputUrl(path) {
   return href;
 }
 
-async function saveJobVideo(blob, jobId) {
+async function saveJobVideo(blob, jobId, onProgress) {
   const ext = blob.type && blob.type.includes('mp4') ? 'mp4' : 'webm';
   const cleaned = String(jobId || `output-${Date.now()}`)
     .replace(/[^a-zA-Z0-9 _-]/g, '')
@@ -2944,23 +2958,44 @@ async function saveJobVideo(blob, jobId) {
     .replace(/^-|-$/g, '')
     .slice(0, 80);
   const name = cleaned ? `podcast-${cleaned}` : `output-${Date.now()}`;
-  const res = await fetch(`./api/assets/outputs?name=${encodeURIComponent(name)}&ext=${ext}`, {
-    method: 'POST',
-    headers: { 'X-Recording-Name': name },
-    body: blob,
-  });
-  if (!res.ok) {
-    let message = 'Could not save the video';
+  const chunkSize = 1024 * 1024;
+  const total = Math.max(1, Math.ceil(blob.size / chunkSize));
+  jobLog('upload start', `${Math.round(blob.size / 1000000)} MB`, `${total} parts`);
+  let savedUrl = '';
+  for (let i = 0; i < total; i++) {
+    const piece = blob.slice(i * chunkSize, Math.min(blob.size, (i + 1) * chunkSize));
+    const done = i === total - 1 ? '&done=1' : '';
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 60000);
+    let res;
     try {
-      const data = await res.json();
-      if (data?.error) message = data.error;
-    } catch {
-      /* ignore */
+      res = await fetch(
+        `./api/assets/outputs?name=${encodeURIComponent(name)}&ext=${ext}&chunk=${i}${done}`,
+        {
+          method: 'POST',
+          headers: { 'X-Recording-Name': name },
+          body: piece,
+          signal: ctrl.signal,
+        }
+      );
+    } catch (err) {
+      if (err?.name === 'AbortError') throw new Error('Saving the video URL timed out. Restart the dev server and export again.');
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    throw new Error(message);
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
+    if (!res.ok) throw new Error(data.error || 'Could not save the video');
+    if (typeof onProgress === 'function') onProgress(Math.round(((i + 1) / total) * 100));
+    if (data.url) savedUrl = data.url;
   }
-  const data = await res.json();
-  return data.url || `assets/outputs/${name}.${ext}`;
+  jobLog('upload done', savedUrl || name);
+  return savedUrl || `assets/outputs/${name}.${ext}`;
 }
 
 async function notifyJobWebhook(webhook, videoUrl, jobId, device) {
@@ -3079,8 +3114,11 @@ async function runAutoJob() {
   });
   if (!blob) throw new Error('Export did not produce a video');
   jobLog('export ready', `${blob.size} bytes`, blob.type || '');
-  setStatus('Job:', 'Saving the video URL…', 'warn');
-  const saved = await saveJobVideo(blob, job.jobId);
+  setStatus('Job:', `Saving the video URL… 0% (${Math.round(blob.size / 1000000)} MB)`, 'warn');
+  const saved = await saveJobVideo(blob, job.jobId, (pct) => {
+    setStatus('Job:', `Saving the video URL… ${pct}%`, 'warn');
+    $('export-status').textContent = `Saving video URL… ${pct}%`;
+  });
   const videoUrl = showOutputUrl(saved);
   jobLog('saved', videoUrl);
   let webhookNote = '';
